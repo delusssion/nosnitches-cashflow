@@ -7,3 +7,4 @@ __pycache__/
 .venv/
 testdata/synthetic/
 .DS_Store
+testdata/golden/all/
