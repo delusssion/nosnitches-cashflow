@@ -8,3 +8,8 @@ __pycache__/
 testdata/synthetic/
 .DS_Store
 testdata/golden/all/
+engine/out*/
+testdata/deals/deal_22_inspect.txt
+testdata/deals/test1.csv
+testdata/deals/test2.csv
+testdata/deals/test_deals3.csv
