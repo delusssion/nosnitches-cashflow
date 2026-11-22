@@ -757,6 +757,99 @@ pub fn format_deal(buf: &mut Vec<u8>, deal: &Deal, events: &[Event]) {
     }
 }
 
+/// Запись событий сделки в формате NDJSON (Newline Delimited JSON, по одному объекту на строку).
+/// Предназначена для прямого потокового экспорта в хранилища и скрипты аналитики (ClickHouse / Python).
+pub fn format_deal_ndjson(buf: &mut Vec<u8>, deal: &Deal, events: &[Event]) {
+    let mut report = [0u8; 10];
+    put_date(&mut report, deal.report_dttm);
+    let mut d = [0u8; 10];
+    let mut ib = itoa::Buffer::new();
+    let disc = deal.discriminator.as_str().as_bytes();
+
+    for e in events {
+        buf.extend_from_slice(b"{\"report_dttm\":\"");
+        buf.extend_from_slice(&report);
+        buf.extend_from_slice(b"\",\"deal_id\":");
+        push_json_str(buf, &deal.deal_id);
+        buf.extend_from_slice(b",\"event_order\":");
+        buf.extend_from_slice(ib.format(e.event_order).as_bytes());
+        buf.extend_from_slice(b",\"payment_dttm\":\"");
+        put_date(&mut d, e.payment_dttm);
+        buf.extend_from_slice(&d);
+        buf.extend_from_slice(b"\",\"payment_type\":\"");
+        buf.extend_from_slice(e.payment_type.as_str().as_bytes());
+        buf.extend_from_slice(b"\",\"stream\":\"");
+        buf.extend_from_slice(e.stream.as_str().as_bytes());
+        buf.extend_from_slice(b"\",\"amount\":");
+        push_fixed(buf, e.amount, 2, false);
+        buf.extend_from_slice(b",\"principal_before\":");
+        push_fixed(buf, e.principal_before, 2, false);
+        buf.extend_from_slice(b",\"principal_after\":");
+        push_fixed(buf, e.principal_after, 2, false);
+        buf.extend_from_slice(b",\"rate\":");
+        if let Some(r) = e.rate {
+            push_fixed(buf, r, 10, true);
+        } else {
+            buf.extend_from_slice(b"null");
+        }
+        buf.extend_from_slice(b",\"base_rate\":");
+        if let Some(r) = e.base_rate {
+            push_fixed(buf, r, 10, true);
+        } else {
+            buf.extend_from_slice(b"null");
+        }
+        buf.extend_from_slice(b",\"accrual_start_dttm\":");
+        if let Some(a) = e.accrual_start_dttm {
+            buf.push(b'"');
+            put_date(&mut d, a);
+            buf.extend_from_slice(&d);
+            buf.push(b'"');
+        } else {
+            buf.extend_from_slice(b"null");
+        }
+        buf.extend_from_slice(b",\"accrual_end_dttm\":");
+        if let Some(a) = e.accrual_end_dttm {
+            buf.push(b'"');
+            put_date(&mut d, a);
+            buf.extend_from_slice(&d);
+            buf.push(b'"');
+        } else {
+            buf.extend_from_slice(b"null");
+        }
+        buf.extend_from_slice(b",\"accrual_days\":");
+        if let Some(n) = e.accrual_days {
+            buf.extend_from_slice(ib.format(n).as_bytes());
+        } else {
+            buf.extend_from_slice(b"null");
+        }
+        buf.extend_from_slice(b",\"year_frac\":");
+        if let Some(y) = e.year_frac {
+            push_fixed(buf, y, 10, false);
+        } else {
+            buf.extend_from_slice(b"null");
+        }
+        buf.extend_from_slice(b",\"discriminator\":\"");
+        buf.extend_from_slice(disc);
+        buf.extend_from_slice(b"\"}\n");
+    }
+}
+
+/// Экранирование и запись строки в JSON (в двойных кавычках).
+fn push_json_str(buf: &mut Vec<u8>, s: &str) {
+    buf.push(b'"');
+    for b in s.bytes() {
+        match b {
+            b'"' => buf.extend_from_slice(b"\\\""),
+            b'\\' => buf.extend_from_slice(b"\\\\"),
+            b'\n' => buf.extend_from_slice(b"\\n"),
+            b'\r' => buf.extend_from_slice(b"\\r"),
+            b'\t' => buf.extend_from_slice(b"\\t"),
+            b => buf.push(b),
+        }
+    }
+    buf.push(b'"');
+}
+
 /// Поле CSV: в кавычках, только если есть запятая, кавычка или перевод строки.
 fn push_field(buf: &mut Vec<u8>, s: &str) {
     if s.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
@@ -935,5 +1028,38 @@ mod tests {
         for (msg, code, field) in cases {
             assert_eq!(classify_row_error(msg), (code, field), "{msg}");
         }
+    }
+
+    #[test]
+    fn ndjson_formatting_and_validity() {
+        let csv = "report_dttm,discriminator,deal_id,currency_id,start_principal_amt,current_principal_amt,deal_dttm,maturity_dttm,rate_type_cd,interest_rate,base_indicator_rate,base_indicator,interest_payment_rule_start_dttm,interest_payment_rule_period_cd,interest_payment_rule_day_num,day_convention_cd,regular_payment_rule_start_dttm,regular_payment_rule_period_cd,regular_payment_rule_day_num,repricing_rule_start_dttm,repricing_rule_period_cd,repricing_rule_day_num,accrued_interest,product,behavior_model_cd,interest_payment,principal_payment,repricing_dttm_schedule,repricing_dttm_rate_schedule,repricing_dttm_rate_schedule_fixed,cap_limit_interest_rate,floor_limit_interest_rate,sub_rate_type_cd,sub_interest_rate,sub_float_indicator,sub_payment_rule_period_cd,sub_payment_rule_day_num,sub_payment_rule_start_dttm,sub_repricing_rule_start_dttm,sub_repricing_rule_period_cd,sub_repricing_rule_day_num,sub_cap_limit_interest_rate,sub_floor_limit_interest_rate,sub_coeff_index,deal_report_dttm,sub_repricing_rule_first_event_flg,indicator_lag_cd,sub_indicator_lag_cd\n\
+2022-08-31,RGM,test_deal_1,RUB,,1000000.0,2022-01-20,2023-04-30,FLOAT,0.11,,CBKEY1M,2022-01-20,1M,10,ACT/ACT ISDA,2022-01-20,1M,20,2022-01-20,1M,15,,mortgage,,,,,,,1.0,0.0,,,,,,,,,,,,,2022-08-31,,,\n";
+        let deal = parse_deals(std::io::Cursor::new(csv))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let event = Event {
+            event_order: 1,
+            payment_dttm: NaiveDate::from_ymd_opt(2022, 9, 10).unwrap(),
+            payment_type: crate::model::PaymentType::InterestPayment,
+            stream: crate::model::Stream::Client,
+            amount: 1234.56,
+            principal_before: 100000.0,
+            principal_after: 100000.0,
+            rate: Some(0.12),
+            base_rate: Some(0.08),
+            accrual_start_dttm: Some(NaiveDate::from_ymd_opt(2022, 8, 31).unwrap()),
+            accrual_end_dttm: Some(NaiveDate::from_ymd_opt(2022, 9, 10).unwrap()),
+            accrual_days: Some(10),
+            year_frac: Some(0.0273972603),
+        };
+        let mut buf = Vec::new();
+        format_deal_ndjson(&mut buf, &deal, &[event]);
+        let s = String::from_utf8(buf).unwrap();
+        assert!(s.ends_with('\n'));
+        assert_eq!(s.lines().count(), 1);
+        assert!(s.contains("\"deal_id\":\"test_deal_1\""));
+        assert!(s.contains("\"amount\":1234.56"));
+        assert!(s.contains("\"discriminator\":\"RGM\""));
     }
 }

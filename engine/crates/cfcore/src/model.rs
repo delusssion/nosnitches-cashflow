@@ -165,7 +165,7 @@ impl PaymentType {
 
     /// Порядок событий в одну дату (методика §8 / контракт):
     /// repricing/sub_repricing → interest → sub_payment → тело → close.
-    pub(crate) fn order_rank(self) -> u8 {
+    pub fn order_rank(self) -> u8 {
         match self {
             PaymentType::Repricing => 0,
             PaymentType::SubRepricing => 1,

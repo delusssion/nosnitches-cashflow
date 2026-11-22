@@ -18,3 +18,5 @@ testdata/deals/deal_22_inspect.txt
 testdata/deals/test1.csv
 testdata/deals/test2.csv
 testdata/deals/test_deals3.csv
+engine/*.txt
+engine/*.csv
