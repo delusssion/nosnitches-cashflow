@@ -12,15 +12,22 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use cfcore::engine::build_cashflow;
 use cfcore::io::{
-    format_deal, parse_deals, read_curves, read_deals, read_rates, write_errors_csv, DealReader,
-    CASHFLOW_HEADER, DEAL_COLUMNS,
+    format_deal, format_deal_ndjson, parse_deals, read_curves, read_deals, read_rates,
+    write_errors_csv, DealReader, CASHFLOW_HEADER, DEAL_COLUMNS,
 };
 use cfcore::model::{Discriminator, PaymentType, RateType};
 use cfcore::{generate, Config, Deal, DealError, Event, Severity};
 use chrono::NaiveDate;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+enum OutputFormat {
+    #[default]
+    Csv,
+    Ndjson,
+}
 
 // ANSI-цвета для терминала
 const RESET: &str = "\x1b[0m";
@@ -79,6 +86,9 @@ enum Command {
         /// Сценарий из файла кривых (колонка scenario): например base или stress
         #[arg(long, value_name = "NAME", requires = "curves")]
         scenario: Option<String>,
+        /// Формат вывода cashflow: csv (по умолчанию) или ndjson
+        #[arg(long, value_enum, default_value_t = OutputFormat::Csv)]
+        format: OutputFormat,
     },
     /// Сверить результат с эталонами: допуск 0,01 ₽, остаток после последнего платежа 0
     Verify {
@@ -142,6 +152,9 @@ enum Command {
         /// Дата расчёта для сделки (YYYY-MM-DD)
         #[arg(long, value_name = "YYYY-MM-DD")]
         report_date: Option<String>,
+        /// Сдвиг сценария к будущим значениям индикатора, б.п. (H3, например: 200 для +200 б.п.)
+        #[arg(long, default_value_t = 0.0)]
+        shift_bp: f64,
     },
 }
 
@@ -159,6 +172,7 @@ fn main() -> Result<()> {
             summary,
             curves,
             scenario,
+            format,
         } => run(&RunArgs {
             deals,
             rates,
@@ -171,6 +185,7 @@ fn main() -> Result<()> {
             summary,
             curves,
             scenario,
+            format,
         }),
         Command::Verify {
             result,
@@ -193,6 +208,7 @@ fn main() -> Result<()> {
             set_fields,
             prepayments,
             clamp_monthly,
+            shift_bp,
         } => scenario(
             &deals,
             &rates,
@@ -203,6 +219,7 @@ fn main() -> Result<()> {
             &set_fields,
             &prepayments,
             clamp_monthly,
+            shift_bp,
         ),
     }
 }
@@ -222,6 +239,7 @@ fn scenario(
     set_fields: &[String],
     prepayments: &[String],
     clamp_monthly: bool,
+    shift_bp: f64,
 ) -> Result<()> {
     let deals = load_deals(deals_path)?;
     let mut base_book = read_rates(rates_path)
@@ -284,6 +302,7 @@ fn scenario(
 
     let base_cfg = Config::default();
     let mod_cfg = Config {
+        scenario_shift: shift_bp / 10_000.0,
         clamp_principal_monthly: clamp_monthly,
         ..Default::default()
     };
@@ -313,13 +332,16 @@ fn scenario(
             ),
         }
     );
-    if !set_fields.is_empty() || !prepayments.is_empty() || clamp_monthly {
+    if !set_fields.is_empty() || !prepayments.is_empty() || clamp_monthly || shift_bp != 0.0 {
         print!("  {BOLD}Модификаторы:{RESET} ");
         for sf in set_fields {
             print!("{YELLOW}[set {sf}]{RESET} ");
         }
         for pp in prepayments {
             print!("{GREEN}[prepayment {pp}]{RESET} ");
+        }
+        if shift_bp != 0.0 {
+            print!("{YELLOW}[shift_bp={shift_bp:+.0} б.п.]{RESET} ");
         }
         if clamp_monthly {
             print!("{CYAN}[clamp_monthly=true]{RESET} ");
@@ -328,20 +350,30 @@ fn scenario(
     }
     println!("{BOLD}{CYAN}========================================================================================================================{RESET}");
 
-    // Собираем все ключи событий: (дата, тип_события, поток)
-    type EvKey = (NaiveDate, &'static str, &'static str);
+    // Собираем все ключи событий: (дата, ранг приоритета, тип_события, поток)
+    type EvKey = (NaiveDate, u8, &'static str, &'static str);
     let mut all_keys: BTreeSet<EvKey> = BTreeSet::new();
 
     let mut base_map: BTreeMap<EvKey, &Event> = BTreeMap::new();
     for e in &base_events {
-        let k = (e.payment_dttm, e.payment_type.as_str(), e.stream.as_str());
+        let k = (
+            e.payment_dttm,
+            e.payment_type.order_rank(),
+            e.payment_type.as_str(),
+            e.stream.as_str(),
+        );
         base_map.insert(k, e);
         all_keys.insert(k);
     }
 
     let mut mod_map: BTreeMap<EvKey, &Event> = BTreeMap::new();
     for e in &mod_events {
-        let k = (e.payment_dttm, e.payment_type.as_str(), e.stream.as_str());
+        let k = (
+            e.payment_dttm,
+            e.payment_type.order_rank(),
+            e.payment_type.as_str(),
+            e.stream.as_str(),
+        );
         mod_map.insert(k, e);
         all_keys.insert(k);
     }
@@ -360,7 +392,7 @@ fn scenario(
     println!("{GRAY}------------------------------------------------------------------------------------------------------------------------{RESET}");
 
     for (row_idx, k) in all_keys.into_iter().enumerate() {
-        let (d, ptype, stream) = k;
+        let (d, _rank, ptype, stream) = k;
         let b_ev = base_map.get(&k).copied();
         let m_ev = mod_map.get(&k).copied();
 
@@ -557,6 +589,54 @@ fn apply_deal_override(deal: &mut Deal, field: &str, val: &str) -> Result<()> {
                 None
             } else {
                 Some(val.parse()?)
+            };
+        }
+        "deal_dttm" => {
+            deal.deal_dttm = if val.is_empty() {
+                None
+            } else {
+                Some(NaiveDate::parse_from_str(val, "%Y-%m-%d").context("дата deal_dttm")?)
+            };
+        }
+        "day_convention_cd" => {
+            deal.day_convention_cd = match val.to_uppercase().as_str() {
+                "ACT/365" => cfcore::model::DayConvention::Act365,
+                _ => cfcore::model::DayConvention::ActActIsda,
+            };
+        }
+        "indicator_lag_cd" => {
+            deal.indicator_lag_cd = if val.is_empty() {
+                None
+            } else {
+                Some(val.to_string())
+            };
+        }
+        "accrued_interest" => {
+            deal.accrued_interest = if val.is_empty() {
+                None
+            } else {
+                Some(val.parse().context("число accrued_interest")?)
+            };
+        }
+        "sub_rate_type_cd" => {
+            deal.sub_rate_type_cd = if val.is_empty() {
+                None
+            } else {
+                Some(val.to_string())
+            };
+        }
+        "sub_float_indicator" => {
+            deal.sub_float_indicator = if val.is_empty() {
+                None
+            } else {
+                Some(val.to_string())
+            };
+        }
+        "sub_coeff_index" => {
+            deal.sub_coeff_index = if val.is_empty() {
+                None
+            } else {
+                Some(val.parse().context("число sub_coeff_index")?)
             };
         }
         _ => bail!("Поле «{field}» пока не поддерживается для прямого override в CLI"),
@@ -867,7 +947,8 @@ fn inspect(deals_path: &Path, deal_id: &str, export_path: Option<&Path>) -> Resu
 
     println!();
     println!(
-        "{BOLD}{CYAN}=== ИНСПЕКЦИЯ СДЕЛКИ: deal_id = {deal_id} (все 48 полей формата 1) ==={RESET}"
+        "{BOLD}{CYAN}=== ИНСПЕКЦИЯ СДЕЛКИ: deal_id = {deal_id} (все {} полей формата 1) ==={RESET}",
+        kv.len()
     );
     for (i, (k, v)) in kv.iter().enumerate() {
         let val_disp = if v.is_empty() {
@@ -906,15 +987,27 @@ fn convert(input_path: &Path, output_path: Option<&Path>) -> Result<()> {
         }
     }
 
-    // Собираем 48 полей в строгом порядке DEAL_COLUMNS
-    let mut row: Vec<String> = Vec::with_capacity(DEAL_COLUMNS.len());
+    // Собираем поля в строгом порядке DEAL_COLUMNS + prepayment при наличии
+    let mut row: Vec<String> = Vec::with_capacity(DEAL_COLUMNS.len() + 1);
     for col in &DEAL_COLUMNS {
         let val = map.get(*col).cloned().unwrap_or_default();
         row.push(val);
     }
 
-    let csv_line = row.join(",");
-    let header_line = DEAL_COLUMNS.join(",");
+    let prepay = map
+        .get("prepayment")
+        .or_else(|| map.get("prepayment_schedule"))
+        .cloned()
+        .unwrap_or_default();
+
+    let (header_line, csv_line) = if !prepay.is_empty() {
+        let mut cols = DEAL_COLUMNS.to_vec();
+        cols.push("prepayment_schedule");
+        row.push(prepay);
+        (cols.join(","), row.join(","))
+    } else {
+        (DEAL_COLUMNS.join(","), row.join(","))
+    };
 
     if let Some(out) = output_path {
         let mut f = BufWriter::new(File::create(out)?);
@@ -1075,6 +1168,7 @@ struct RunArgs {
     summary: Option<PathBuf>,
     curves: Option<PathBuf>,
     scenario: Option<String>,
+    format: OutputFormat,
 }
 
 /// Сводка прогона (`--summary`).
@@ -1164,7 +1258,12 @@ fn run(args: &RunArgs) -> Result<()> {
         std::fs::create_dir_all(&args.out_dir)
             .with_context(|| format!("создание каталога {}", args.out_dir.display()))?;
     }
-    let cashflow_path = args.out_dir.join("cashflow.csv");
+    let is_ndjson = args.format == OutputFormat::Ndjson;
+    let cashflow_path = if is_ndjson {
+        args.out_dir.join("cashflow.ndjson")
+    } else {
+        args.out_dir.join("cashflow.csv")
+    };
     let errors_path = args.out_dir.join("errors.csv");
 
     // Чтение.
@@ -1216,8 +1315,10 @@ fn run(args: &RunArgs) -> Result<()> {
                     .with_context(|| format!("создание {}", cf_path.display()))?,
             )
         };
-        out.write_all(CASHFLOW_HEADER.join(",").as_bytes())?;
-        out.write_all(b"\n")?;
+        if !is_ndjson {
+            out.write_all(CASHFLOW_HEADER.join(",").as_bytes())?;
+            out.write_all(b"\n")?;
+        }
         let mut errors = Vec::new();
         let mut sum = Summary::default();
         for c in out_rx {
@@ -1233,7 +1334,7 @@ fn run(args: &RunArgs) -> Result<()> {
             sum.events += c.events;
             errors.extend(c.errors);
         }
-        out.flush().context("закрытие cashflow.csv")?;
+        out.flush().context("закрытие файла cashflow")?;
         if to_stdout {
             write_errors_csv(io::stderr(), &errors).context("запись errors.csv в stderr")?;
         } else {
@@ -1269,7 +1370,11 @@ fn run(args: &RunArgs) -> Result<()> {
                                     .filter(|e| e.severity == Severity::Warning)
                                     .count();
                                 c.events += events.len();
-                                format_deal(&mut bytes, deal, &events);
+                                if is_ndjson {
+                                    format_deal_ndjson(&mut bytes, deal, &events);
+                                } else {
+                                    format_deal(&mut bytes, deal, &events);
+                                }
                                 c.errors.extend(errors);
                             }
                             Err(e) => {

@@ -40,6 +40,7 @@ cfgen scenario --deals ../testdata/deals/test_deals.csv --rates ../testdata/rate
 | `--report-date` | из сделки | дата расчёта для всех сделок |
 | `--clamp-monthly` | выкл. | не больше одного платежа тела в месяц |
 | `--summary FILE` | — | сводка прогона в JSON: сделки, события, время, сделок/с |
+| `--format` | `csv` | формат вывода cashflow: `csv` или `ndjson` (по одной JSON-строке на событие) |
 | `--curves FILE` | — | кривые прогноза индикатора от команды 2: после даты расчёта вместо H3 |
 | `--scenario NAME` | — | сценарий из файла кривых (колонка `scenario`): `base`, `stress`, … |
 
@@ -57,6 +58,8 @@ cfgen run --deals deals.csv --rates key_rate.csv --curves curves.csv --scenario 
 
 ```bash
 cat deals.csv | cfgen run --deals - --rates key_rate.csv --out-dir - > cashflow.csv 2> errors.csv
+# либо стриминг NDJSON построчно прямо в ClickHouse / Python:
+cat deals.csv | cfgen run --deals - --rates key_rate.csv --out-dir - --format ndjson 2> errors.csv
 ```
 
 **Как библиотека Rust.**
