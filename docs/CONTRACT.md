@@ -135,7 +135,7 @@ report_dttm,deal_id,event_order,payment_dttm,payment_type,stream,amount,principa
 | Колонка | Смысл |
 |---|---|
 | `event_order` | порядок события внутри сделки, с 1 |
-| `payment_type` | `interest_payment`, `principal_payment`, `close_payment`, `repricing`, `sub_payment`, `sub_repricing`, `prepayment` (досрочное погашение из `prepayment_schedule`, спринт 3) |
+| `payment_type` | `interest_payment`, `principal_payment`, `close_payment`, `repricing`, `sub_payment`, `sub_repricing`, `prepayment` (досрочное погашение из `prepayment_schedule` или поведенческой модели H13) |
 | `stream` | `client` — платежи клиента; `sub` — субсидия |
 | `amount` | сумма платежа со **знаком сделки** (депозит → отрицательные суммы); для `repricing`/`sub_repricing` = `0` |
 | `principal_before/after` | остаток тела до и после события (со знаком сделки) |
@@ -144,7 +144,7 @@ report_dttm,deal_id,event_order,payment_dttm,payment_type,stream,amount,principa
 | `accrual_start_dttm/end_dttm` | период начисления процентов для `interest_payment`/`sub_payment`, иначе пусто |
 | `accrual_days`, `year_frac` | дни и доля года периода начисления |
 
-Порядок событий в один день: `repricing`/`sub_repricing` → `interest_payment` → `sub_payment` → `prepayment` → `principal_payment` → `close_payment`.
+Порядок событий в один день: `repricing`/`sub_repricing` → `interest_payment` → `sub_payment` → `principal_payment` → `prepayment` → `close_payment` (H12: плановое тело раньше досрочки).
 
 Правила:
 - В выход попадают только события с `payment_dttm > report_dttm` (гипотеза H6: событие ровно в дату расчёта считается прошлым).
@@ -154,7 +154,7 @@ report_dttm,deal_id,event_order,payment_dttm,payment_type,stream,amount,principa
 
 Ошибки сделок — отдельный файл `errors.csv`: `deal_id,severity,code,field,message`. `severity`: `error` (сделка не посчитана) или `warning` (посчитана, но есть замечание).
 
-Коды: ошибки разбора строки — `MISSING_FIELD`, `BAD_DATE`, `BAD_NUMBER`, `BAD_PERIOD`, `UNKNOWN_DISCRIMINATOR`, `BAD_CSV`; сделки — `UNSUPPORTED_CURRENCY`, `MATURITY_BEFORE_REPORT`, `FLOAT_NO_INDICATOR` (error); `SCHEDULE_SUM_MISMATCH` (H9), `FLOAT_NO_REPRICING`, `DUPLICATE_PRINCIPAL_IN_MONTH` (warning).
+Коды: ошибки разбора строки — `MISSING_FIELD`, `BAD_DATE`, `BAD_NUMBER`, `BAD_PERIOD`, `UNKNOWN_DISCRIMINATOR`, `BAD_CSV`; сделки — `UNSUPPORTED_CURRENCY`, `MATURITY_BEFORE_REPORT`, `FLOAT_NO_INDICATOR` (error); `SCHEDULE_SUM_MISMATCH` (H9), `FLOAT_NO_REPRICING`, `DUPLICATE_PRINCIPAL_IN_MONTH` (больше одного планового платежа тела в календарном месяце, досрочки не считаются; H11) (warning).
 
 ## Формат 4. Эталон — `testdata/golden/deal_<id>.csv`
 
@@ -175,5 +175,7 @@ report_dttm,deal_id,event_order,payment_dttm,payment_type,stream,amount,principa
 | H7 | `ANN`: аннуитет пересчитывается от остатка на дату расчёта и при каждом репрайсинге; ставка периода = годовая × месяцы периода / 12 |
 | H8 | Выходные/праздники не переносим |
 | H9 | Если сумма явного графика тела ≠ остатку, разница уходит в `close_payment` в дату погашения + warning |
-| H10 | Досрочка уменьшает остаток, срок не меняется: ANN пересчитывает платёж, RGM — долю тела на оставшиеся даты (включая плановую дату тела в день досрочки); досрочка на весь остаток закрывает сделку |
-| H11 | «Не больше одного платежа тела в месяц» (замечание эксперта) — по флагу `--clamp-monthly`: плановая дата тела в месяце погашения схлопывается в `close_payment`; по умолчанию выключено |
+| H10 | Досрочка уменьшает остаток, срок не меняется: ANN пересчитывает платёж, RGM — долю тела на оставшиеся даты тела строго после досрочки; досрочка на весь остаток закрывает сделку |
+| H11 | «Не больше одного платежа тела в месяц» (замечание эксперта): считаются только плановые `principal_payment`/`close_payment`, досрочки — нет. Без флага — warning `DUPLICATE_PRINCIPAL_IN_MONTH`; с флагом `--clamp-monthly` в каждом месяце остаётся последняя плановая дата тела (в месяце погашения — `close_payment`), суммы выпавших дат SIMPLE переходят на неё; по умолчанию выключено |
+| H12 | Досрочка в дату планового платежа тела идёт после него: плановое тело дня — по прежнему графику, пересчёт (H10) — на следующие даты |
+| H13 | Поведенческие модели досрочек по `behavior_model_cd` (по флагу `cfgen run --behavior`): в каждую будущую дату процентов до погашения досрочка = остаток × (1 − (1 − s)^m), s — месячная доля модели, не больше 2 % в месяц, m — месяцев в периоде. Доли — встроенная таблица или файл `--behavior-models` (`behavior_model_cd,monthly_rate`). Сделки с `prepayment_schedule` модель не получают; по умолчанию выключено |
