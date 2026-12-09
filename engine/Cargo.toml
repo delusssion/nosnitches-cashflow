@@ -5,6 +5,8 @@ members = ["crates/cfcore", "crates/cfgen"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+# NPV Analytics (команда 3) собирает cfgen в Docker на rust:1.85 с --locked
+rust-version = "1.85"
 
 [workspace.dependencies]
 chrono = "0.4"
