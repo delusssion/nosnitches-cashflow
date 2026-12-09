@@ -6,6 +6,7 @@
   "description": "Генератор синтетического портфеля сделок (формат 1 docs/CONTRACT.md)",
   "scripts": {
     "gen": "tsx src/cli.ts",
+    "gen:bank": "tsx src/cli.ts --profile bank --n 1500000 --seed 42 --out ../../testdata/synthetic/deals_bank_1_5m.csv",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test src/*.test.ts"
   },
