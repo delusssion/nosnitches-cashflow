@@ -42,8 +42,11 @@ fn quantum_team_base_vs_stress_on_float_deal() {
     let (events_base, errs_base) = build_cashflow(&deal22, &book_base, &cfg);
     let (events_stress, errs_stress) = build_cashflow(&deal22, &book_stress, &cfg);
 
-    assert!(errs_base.is_empty(), "базовый прогон без ошибок");
-    assert!(errs_stress.is_empty(), "стресс прогон без ошибок");
+    // у сделки 22 только предупреждение о двух платежах тела в апреле 2023 (H11)
+    let no_errors =
+        |errs: &[cfcore::DealError]| errs.iter().all(|e| e.severity == cfcore::Severity::Warning);
+    assert!(no_errors(&errs_base), "базовый прогон без ошибок");
+    assert!(no_errors(&errs_stress), "стресс прогон без ошибок");
 
     // Проверка 1: До первой точки прогноза (до 2022-12-01) base_rate совпадает (0.08)
     let repr_sep_base = events_base
