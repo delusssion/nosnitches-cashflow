@@ -38,7 +38,7 @@ describe('вывод движка cfgen (спринт 3)', () => {
     expect(parseCsvText(dealsSample, 'deals').errors).toEqual([]);
   });
 
-  it('досрочное погашение идёт перед плановым телом того же дня, входит в сумму тела', () => {
+  it('досрочное погашение идёт после планового тела того же дня (H12), входит в сумму тела', () => {
     const base = {
       report_dttm: '2022-08-31',
       deal_id: 'P',
@@ -63,15 +63,15 @@ describe('вывод движка cfgen (спринт 3)', () => {
         ...p,
       }) as CashflowEvent;
     const events = [
-      ev({ payment_type: 'principal_payment', amount: 100, principal_after: 50 }),
-      ev({ payment_type: 'prepayment', amount: 250, principal_after: 150 }),
+      ev({ payment_type: 'prepayment', amount: 250, principal_after: 50 }),
+      ev({ payment_type: 'principal_payment', amount: 100, principal_after: 300 }),
       ev({ payment_type: 'interest_payment', amount: 5 }),
     ];
     const list = indexByDeal(events).get('P')!;
     expect(list.map((e) => e.payment_type)).toEqual([
       'interest_payment',
-      'prepayment',
       'principal_payment',
+      'prepayment',
     ]);
     const [s] = buildStore(events).summaries;
     expect(s).toMatchObject({ principalTotal: 350, prepaymentTotal: 250 });

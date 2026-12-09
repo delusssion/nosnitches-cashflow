@@ -29,14 +29,14 @@ export const Discriminator = {
 } as const;
 export type Discriminator = (typeof Discriminator)[keyof typeof Discriminator];
 
-/** Порядок событий в один день: контракт + досрочное погашение перед плановым телом (движок, спринт 3). */
+/** Порядок событий в один день (контракт): плановое тело раньше досрочки (H12). */
 export const EVENT_DAY_ORDER: Record<PaymentType, number> = {
   repricing: 0,
   sub_repricing: 0,
   interest_payment: 1,
   sub_payment: 2,
-  prepayment: 3,
-  principal_payment: 4,
+  principal_payment: 3,
+  prepayment: 4,
   close_payment: 5,
 };
 
