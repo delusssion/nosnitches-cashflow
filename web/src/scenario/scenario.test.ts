@@ -16,7 +16,7 @@ describe('сценарий «было / стало» (вывод движка)',
   });
 
   it('досрочка по сделке 22 экономит проценты и появляется новой строкой', () => {
-    expect(deal('22').dInterest).toBeCloseTo(72117.54 - 83551.0, 1);
+    expect(deal('22').dInterest).toBeCloseTo(70211.96 - 83551.0, 1); // H12: досрочка после тела 20.11
     expect(deal('22').closeShiftDays).toBe(0); // закрытие остаётся в дату погашения (B13)
     expect(deal('22').after!.prepayment).toBe(250000);
     const rows = diffRows(
