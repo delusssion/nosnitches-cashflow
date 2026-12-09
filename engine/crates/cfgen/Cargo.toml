@@ -3,6 +3,7 @@ name = "cfgen"
 description = "CLI калькулятора денежных потоков поверх cfcore"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "cfgen"

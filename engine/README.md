@@ -61,7 +61,28 @@ cfgen run --deals deals.csv --rates key_rate.csv --behavior --out-dir out_behavi
 cfgen scenario --deals ../testdata/deals/test_deals.csv --rates ../testdata/rates/key_rate.csv --deal-id 47 --behavior
 ```
 
+## Как подключить (команда 2, QuantumTeam)
+
+QuantumTeam отдаёт бескупонную G-кривую MOEX по сценариям (`moex.csv`, формат 2в контракта). `cfgen moex-curves` переводит её в прогноз CBKEY1M формата 2б: точка на каждый месяц от даты торгов, значение — простая форвардная ставка на месяц (H14). Сценарии сохраняют их коды.
+
+```bash
+curl -o moex.csv http://<quantum>/api/v1/exports/curves/<id>/moex.csv
+cfgen moex-curves --moex moex.csv --out curves.csv            # 7 сценариев × 360 мес.
+cfgen run --deals deals.csv --rates key_rate.csv --curves curves.csv --scenario base        --out-dir out_base
+cfgen run --deals deals.csv --rates key_rate.csv --curves curves.csv --scenario parallel_up --out-dir out_up
+```
+
+Если у команды 2 появится своя модель КС, её файл формата 2б подаётся в `--curves` напрямую, конвертер не нужен. Сквозной тест на их выгрузке — `crates/cfcore/tests/moex.rs`.
+
 ## Как подключить (команда 3)
+
+NPV Analytics собирает `cfgen` в Docker из закреплённого коммита на `rust:1.85` с `cargo build --locked`. Минимальная версия Rust закреплена в `Cargo.toml` (`rust-version = "1.85"`), CI проверяет сборку на 1.85 с `--locked` (job `msrv`).
+
+Что изменилось после коммита `77ca457`, закреплённого у NPV Analytics. Интерфейс `run` и форматы файлов прежние, флаги по умолчанию результат не меняют, кроме двух пунктов ниже.
+
+- `errors.csv`: новые строки `warning` `DUPLICATE_PRINCIPAL_IN_MONTH` (H11). Расчёт сделки не меняется, статус `partial` они не дают: он только для `error`.
+- Сделки с `prepayment_schedule`: досрочка в дату планового тела идёт после него (H12), суммы таких сделок изменились.
+- Новое по флагам: `--behavior` / `--behavior-models` (модели досрочек H13), `cfgen moex-curves` (кривая QuantumTeam → прогноз КС, H14), `--format ndjson`.
 
 **Потоком, без промежуточных файлов.** `-` вместо пути: сделки из stdin, кэшфлоу в stdout, `errors.csv` и сводка — в stderr.
 
@@ -91,4 +112,4 @@ let all = generate_portfolio(&deals, &rates, &Config::default());          // п
 
 ## Производительность
 
-1 000 000 синтетических сделок (187 млн событий, 22,7 ГБ CSV) на Apple M4, 10 потоков: ~30 с с записью на диск, 330–414 МБ памяти; без записи — 11–25 с. Подробности и замеры до/после — [`docs/DECISIONS.md`](../docs/DECISIONS.md).
+1 000 000 синтетических сделок (187 млн событий, 22,7 ГБ CSV) на Apple M4, 10 потоков: ~30 с с записью на диск, 330–414 МБ памяти; без записи — 11–25 с. Портфель банка на 1,5 млн сделок (`gen-portfolio --profile bank`): 58,7 с с записью 23 ГБ, 33,5 с потоком в stdout; с `--behavior` — 83,5 и 56,2 с; память ≤ 0,5 ГБ. Подробности и замеры до/после — [`docs/DECISIONS.md`](../docs/DECISIONS.md).
