@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
+use cfcore::engine::behavior::BehaviorModels;
 use cfcore::engine::build_cashflow;
 use cfcore::io::{
     format_deal, format_deal_ndjson, parse_deals, read_curves, read_deals, read_rates,
@@ -89,6 +90,12 @@ enum Command {
         /// Формат вывода cashflow: csv (по умолчанию) или ndjson
         #[arg(long, value_enum, default_value_t = OutputFormat::Csv)]
         format: OutputFormat,
+        /// H13: досрочки по поведенческим моделям behavior_model_cd (встроенная таблица долей)
+        #[arg(long)]
+        behavior: bool,
+        /// H13: своя таблица моделей CSV «behavior_model_cd,monthly_rate»; включает --behavior
+        #[arg(long, value_name = "FILE")]
+        behavior_models: Option<PathBuf>,
     },
     /// Сверить результат с эталонами: допуск 0,01 ₽, остаток после последнего платежа 0
     Verify {
@@ -155,6 +162,12 @@ enum Command {
         /// Сдвиг сценария к будущим значениям индикатора, б.п. (H3, например: 200 для +200 б.п.)
         #[arg(long, default_value_t = 0.0)]
         shift_bp: f64,
+        /// H13: досрочки по поведенческим моделям behavior_model_cd (встроенная таблица долей)
+        #[arg(long)]
+        behavior: bool,
+        /// H13: своя таблица моделей CSV «behavior_model_cd,monthly_rate»; включает --behavior
+        #[arg(long, value_name = "FILE")]
+        behavior_models: Option<PathBuf>,
     },
 }
 
@@ -173,6 +186,8 @@ fn main() -> Result<()> {
             curves,
             scenario,
             format,
+            behavior,
+            behavior_models,
         } => run(&RunArgs {
             deals,
             rates,
@@ -186,6 +201,7 @@ fn main() -> Result<()> {
             curves,
             scenario,
             format,
+            behavior: load_behavior(behavior, behavior_models.as_deref())?,
         }),
         Command::Verify {
             result,
@@ -209,6 +225,8 @@ fn main() -> Result<()> {
             prepayments,
             clamp_monthly,
             shift_bp,
+            behavior,
+            behavior_models,
         } => scenario(
             &deals,
             &rates,
@@ -220,8 +238,23 @@ fn main() -> Result<()> {
             &prepayments,
             clamp_monthly,
             shift_bp,
+            load_behavior(behavior, behavior_models.as_deref())?,
         ),
     }
+}
+
+/// H13: реестр моделей досрочек — встроенный, дополненный файлом, или `None`.
+fn load_behavior(enabled: bool, file: Option<&Path>) -> Result<Option<Arc<BehaviorModels>>> {
+    let models = match file {
+        Some(path) => {
+            let f = File::open(path).with_context(|| format!("открытие {}", path.display()))?;
+            BehaviorModels::from_csv(BehaviorModels::builtin(), f)
+                .map_err(|e| anyhow!("модели досрочек {}: {e}", path.display()))?
+        }
+        None if enabled => BehaviorModels::builtin(),
+        None => return Ok(None),
+    };
+    Ok(Some(Arc::new(models)))
 }
 
 // ==============================================================================================
@@ -240,6 +273,7 @@ fn scenario(
     prepayments: &[String],
     clamp_monthly: bool,
     shift_bp: f64,
+    behavior: Option<Arc<BehaviorModels>>,
 ) -> Result<()> {
     let deals = load_deals(deals_path)?;
     let mut base_book = read_rates(rates_path)
@@ -301,9 +335,11 @@ fn scenario(
     }
 
     let base_cfg = Config::default();
+    let with_behavior = behavior.is_some();
     let mod_cfg = Config {
         scenario_shift: shift_bp / 10_000.0,
         clamp_principal_monthly: clamp_monthly,
+        behavior,
         ..Default::default()
     };
 
@@ -332,7 +368,12 @@ fn scenario(
             ),
         }
     );
-    if !set_fields.is_empty() || !prepayments.is_empty() || clamp_monthly || shift_bp != 0.0 {
+    if !set_fields.is_empty()
+        || !prepayments.is_empty()
+        || clamp_monthly
+        || shift_bp != 0.0
+        || with_behavior
+    {
         print!("  {BOLD}Модификаторы:{RESET} ");
         for sf in set_fields {
             print!("{YELLOW}[set {sf}]{RESET} ");
@@ -342,6 +383,12 @@ fn scenario(
         }
         if shift_bp != 0.0 {
             print!("{YELLOW}[shift_bp={shift_bp:+.0} б.п.]{RESET} ");
+        }
+        if with_behavior {
+            print!(
+                "{GREEN}[behavior {}]{RESET} ",
+                mod_deal.behavior_model_cd.as_deref().unwrap_or("—")
+            );
         }
         if clamp_monthly {
             print!("{CYAN}[clamp_monthly=true]{RESET} ");
@@ -1169,6 +1216,7 @@ struct RunArgs {
     curves: Option<PathBuf>,
     scenario: Option<String>,
     format: OutputFormat,
+    behavior: Option<Arc<BehaviorModels>>,
 }
 
 /// Сводка прогона (`--summary`).
@@ -1185,6 +1233,8 @@ struct Summary {
     deals_per_sec: f64,
     /// Сценарий ставок: кривая команды 2 или H3 со сдвигом.
     rates_scenario: String,
+    /// H13: включены ли поведенческие модели досрочек.
+    behavior_models: bool,
 }
 
 /// Сделок в одном куске пачки, который целиком считает один поток.
@@ -1245,6 +1295,7 @@ fn run(args: &RunArgs) -> Result<()> {
     let cfg = Config {
         scenario_shift: args.shift_bp / 10_000.0,
         clamp_principal_monthly: args.clamp_monthly,
+        behavior: args.behavior.clone(),
         ..Config::default()
     };
     let pool = rayon::ThreadPoolBuilder::new()
@@ -1422,6 +1473,7 @@ fn run(args: &RunArgs) -> Result<()> {
     if args.shift_bp != 0.0 {
         sum.rates_scenario += &format!(" {:+} б.п.", args.shift_bp);
     }
+    sum.behavior_models = args.behavior.is_some();
     let line = format!(
         "сделок: {} | посчитано: {} | с ошибками: {} | предупреждений: {} | событий: {} | потоков: {} | {:.2} с | {:.0} сделок/с",
         sum.deals_read,

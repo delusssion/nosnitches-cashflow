@@ -29,6 +29,16 @@ H9_SCHEDULE_DIFF_TO_CLOSE = True  # разница явного графика �
 H10_PREPAY_KEEPS_TERM = True  # досрочка: срок прежний, ANN — новый платёж, RGM — новая доля тела
 H11_CLAMP_PRINCIPAL_MONTHLY = False  # не больше одной плановой даты тела в месяце (в движке — --clamp-monthly)
 H12_PREPAY_AFTER_SCHEDULED = True  # в один день: сначала плановое тело, потом досрочка
+H13_MAX_MONTHLY_PREPAY = 0.02  # модели досрочек: не больше 2 % остатка в месяц
+
+# H13: месячные доли досрочки по behavior_model_cd — гипотеза до ответа экспертов (Q29).
+BEHAVIOR_BUILTIN = {
+    "PREPAYMENT_CONSUMER": 0.015,
+    "PREPAYMENT_MORTGAGE": 0.010,
+    "PREPAYMENT_AUTO": 0.012,
+    "PREPAYMENT_MR8_CRED": 0.005,
+    "PREPAYMENT_MR8_DEP": 0.008,
+}
 
 # --- Наши решения по открытым вопросам (docs/QUESTIONS.md) -------------------------------
 Q13_ACCRUED_FROM_FIELD = True  # accrued_interest задан → это проценты, накопленные на дату расчёта
@@ -168,6 +178,7 @@ class Scenario:
 
     shift_bp: float = 0.0
     curves: dict[str, list[tuple[dt.date, float]]] = field(default_factory=dict)
+    behavior: dict[str, float] | None = None  # H13: модели досрочек; None — выключены
 
 
 @dataclass
@@ -480,12 +491,24 @@ def generate_with_warnings(
                          accrual_days=(acc[1] - acc[0]).days, year_frac=tau(acc[0], acc[1]))
         events.append(event)
 
+    # H13: модель досрочек — только у сделок без явного графика досрочек
+    smm = None
+    if scenario.behavior is not None and not prepay_raw.strip():
+        smm = scenario.behavior.get(deal.get("behavior_model_cd") or "")
+        smm = min(max(smm, 0.0), H13_MAX_MONTHLY_PREPAY) if smm else None
+    behavior_prev = report
+
     def prepay_step(p: dt.date) -> bool:
-        """Досрочка в дату p (H10); True — она погасила весь остаток."""
-        nonlocal balance, accrued, ann_payment, rgm_share
-        if p not in prepay:
+        """Досрочка в дату p (H10, H13); True — она погасила весь остаток."""
+        nonlocal balance, accrued, ann_payment, rgm_share, behavior_prev
+        raw = prepay.get(p)
+        if raw is None and smm and p < maturity and p in interest_future:
+            m = (p - behavior_prev).days * 12 / 365
+            behavior_prev = p
+            raw = abs(balance) * (1 - (1 - smm) ** m)
+        if raw is None:
             return False
-        amount = min(abs(prepay[p]), abs(balance)) * (1 if balance > 0 else -1)
+        amount = min(abs(raw), abs(balance)) * (1 if balance > 0 else -1)
         if amount == 0:
             return False
         closes = abs(balance - amount) < 1e-9
