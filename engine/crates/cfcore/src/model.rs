@@ -137,6 +137,10 @@ pub struct Deal {
     pub prepayment_schedule: Vec<(NaiveDate, f64)>,
 }
 
+/// H12: в один день сначала плановое тело, потом досрочка; график пересчитывается
+/// на даты тела строго позже дня досрочки. `false` — досрочка раньше планового тела.
+pub const H12_PREPAYMENT_AFTER_SCHEDULED: bool = true;
+
 /// Тип события кэшфлоу — колонка `payment_type` формата 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaymentType {
@@ -146,7 +150,7 @@ pub enum PaymentType {
     Repricing,
     SubPayment,
     SubRepricing,
-    /// Зарезервировано: досрочное погашение (формулы пришлют эксперты).
+    /// Досрочное погашение: из `prepayment_schedule` или поведенческой модели.
     Prepayment,
 }
 
@@ -164,15 +168,21 @@ impl PaymentType {
     }
 
     /// Порядок событий в одну дату (методика §8 / контракт):
-    /// repricing/sub_repricing → interest → sub_payment → тело → close.
+    /// repricing/sub_repricing → interest → sub_payment → тело → prepayment → close
+    /// (H12: досрочка после планового тела того же дня).
     pub fn order_rank(self) -> u8 {
+        let (prepay, principal) = if H12_PREPAYMENT_AFTER_SCHEDULED {
+            (5, 4)
+        } else {
+            (4, 5)
+        };
         match self {
             PaymentType::Repricing => 0,
             PaymentType::SubRepricing => 1,
             PaymentType::InterestPayment => 2,
             PaymentType::SubPayment => 3,
-            PaymentType::Prepayment => 4,
-            PaymentType::PrincipalPayment => 5,
+            PaymentType::Prepayment => prepay,
+            PaymentType::PrincipalPayment => principal,
             PaymentType::ClosePayment => 6,
         }
     }

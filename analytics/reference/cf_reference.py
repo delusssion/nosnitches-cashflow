@@ -27,6 +27,8 @@ H7_ANN_RECALC_ON_REPRICING = True  # ANN: аннуитет от остатка �
 H8_NO_BUSINESS_DAY_SHIFT = True  # выходные и праздники не переносим (ничего не делаем)
 H9_SCHEDULE_DIFF_TO_CLOSE = True  # разница явного графика тела и остатка — в close_payment + warning
 H10_PREPAY_KEEPS_TERM = True  # досрочка: срок прежний, ANN — новый платёж, RGM — новая доля тела
+H11_CLAMP_PRINCIPAL_MONTHLY = False  # не больше одной плановой даты тела в месяце (в движке — --clamp-monthly)
+H12_PREPAY_AFTER_SCHEDULED = True  # в один день: сначала плановое тело, потом досрочка
 
 # --- Наши решения по открытым вопросам (docs/QUESTIONS.md) -------------------------------
 Q13_ACCRUED_FROM_FIELD = True  # accrued_interest задан → это проценты, накопленные на дату расчёта
@@ -38,8 +40,8 @@ DAY_ORDER = {
     "sub_repricing": 0,
     "interest_payment": 1,
     "sub_payment": 2,
-    "prepayment": 2.5,  # досрочка — раньше планового тела того же дня (контракт, спринт 3)
     "principal_payment": 3,
+    "prepayment": 3.5 if H12_PREPAY_AFTER_SCHEDULED else 2.9,  # H12: досрочка после планового тела
     "close_payment": 4,
 }
 
@@ -279,7 +281,13 @@ def principal_dates_all(deal: dict[str, str], maturity: dt.date, interest_dates:
         dates = []
     else:
         dates = interest_dates
-    return sorted({d for d in dates if d <= maturity} | {maturity})
+    dates = sorted({d for d in dates if d <= maturity} | {maturity})
+    return keep_last_in_month(dates) if H11_CLAMP_PRINCIPAL_MONTHLY else dates
+
+
+def keep_last_in_month(dates: list[dt.date]) -> list[dt.date]:
+    """H11: в каждом календарном месяце остаётся последняя дата тела."""
+    return [d for k, d in enumerate(dates) if k + 1 == len(dates) or (dates[k + 1].year, dates[k + 1].month) != (d.year, d.month)]
 
 
 def is_future(d: dt.date, report: dt.date) -> bool:
@@ -472,6 +480,34 @@ def generate_with_warnings(
                          accrual_days=(acc[1] - acc[0]).days, year_frac=tau(acc[0], acc[1]))
         events.append(event)
 
+    def prepay_step(p: dt.date) -> bool:
+        """Досрочка в дату p (H10); True — она погасила весь остаток."""
+        nonlocal balance, accrued, ann_payment, rgm_share
+        if p not in prepay:
+            return False
+        amount = min(abs(prepay[p]), abs(balance)) * (1 if balance > 0 else -1)
+        if amount == 0:
+            return False
+        closes = abs(balance - amount) < 1e-9
+        emit(p, "prepayment", "client", amount, balance, 0.0 if closes else balance - amount,
+             rate_used, base_used)
+        balance = 0.0 if closes else balance - amount
+        if closes:
+            # досрочка на весь остаток закрывает сделку: проценты за хвост — в этот же день
+            if accrued != 0:
+                emit(p, "interest_payment", "client", accrued, 0.0, 0.0, rate_used, base_used,
+                     (last_interest, p))
+                accrued = 0.0
+            return True
+        # оставшиеся даты тела; плановая дата p — только если её платёж ещё впереди (H12)
+        n_rest = len([d for d in principal_future if d > p or (d == p and not H12_PREPAY_AFTER_SCHEDULED)])
+        if H10_PREPAY_KEEPS_TERM and n_rest:
+            if disc == "ANN":
+                ann_payment = annuity(balance, rate, months, n_rest)
+            elif disc == "RGM":
+                rgm_share = balance / n_rest
+        return False
+
     for p in points:
         # 3.1 Начисление на отрезке [cursor, p) при текущих остатке и ставке: I += B · r · τ.
         accrued += balance * rate * tau(cursor, p)
@@ -506,28 +542,8 @@ def generate_with_warnings(
             sub_accrued = 0.0
             last_sub = p
 
-        # 3.4а Досрочное погашение (H10): остаток меньше, срок прежний.
-        if p in prepay:
-            amount = min(abs(prepay[p]), abs(balance)) * (1 if balance > 0 else -1)
-            if amount != 0:
-                closes = abs(balance - amount) < 1e-9
-                emit(p, "prepayment", "client", amount, balance, 0.0 if closes else balance - amount,
-                     rate_used, base_used)
-                balance = 0.0 if closes else balance - amount
-                if closes:
-                    # досрочка на весь остаток закрывает сделку: проценты за хвост — в этот же день
-                    if accrued != 0:
-                        emit(p, "interest_payment", "client", accrued, 0.0, 0.0, rate_used, base_used,
-                             (last_interest, p))
-                        accrued = 0.0
-                    break
-                # оставшиеся даты тела — включая плановую дату p: она идёт после досрочки
-                n_rest = len([d for d in principal_future if d >= p])
-                if H10_PREPAY_KEEPS_TERM and n_rest:
-                    if disc == "ANN":
-                        ann_payment = annuity(balance, rate, months, n_rest)
-                    elif disc == "RGM":
-                        rgm_share = balance / n_rest
+        if not H12_PREPAY_AFTER_SCHEDULED and prepay_step(p):
+            break
 
         # 3.5 Погашение тела.
         if p in principal_future:
@@ -560,6 +576,9 @@ def generate_with_warnings(
             if balance == 0:
                 break
 
+        if H12_PREPAY_AFTER_SCHEDULED and prepay_step(p):
+            break
+
         # 3.6 ANN: пересчёт платежа после пересмотра ставки (H7).
         if disc == "ANN" and repriced and H7_ANN_RECALC_ON_REPRICING:
             n_left = len([d for d in principal_future if d > p])
@@ -569,6 +588,16 @@ def generate_with_warnings(
     events.sort(key=lambda e: (e["payment_dttm"], DAY_ORDER[e["payment_type"]]))
     for k, e in enumerate(events, start=1):
         e.update(report_dttm=report, deal_id=deal["deal_id"], event_order=k, discriminator=disc)
+    # §5.5: два плановых платежа тела в одном месяце — предупреждение (досрочки не считаются)
+    months = [(e["payment_dttm"].year, e["payment_dttm"].month) for e in events
+              if e["payment_type"] in ("principal_payment", "close_payment")]
+    dup = sorted({a for a, b in zip(months, months[1:]) if a == b})
+    if dup:
+        y, m = dup[0]
+        field_name = "principal_payment" if disc == "SIMPLE" else "regular_payment_rule_period_cd"
+        warnings.append(("DUPLICATE_PRINCIPAL_IN_MONTH", field_name,
+                         f"несколько платежей тела в месяце {y:04d}-{m:02d} (месяцев с повтором: {len(dup)}); "
+                         "схлопывает --clamp-monthly (H11)"))
     return events, warnings
 
 
