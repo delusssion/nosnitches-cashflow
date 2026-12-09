@@ -92,6 +92,22 @@ fn engine_matches_shift200_scenario_goldens() {
     );
 }
 
+#[test]
+fn engine_matches_behavior_scenario_goldens() {
+    let cfg = Config {
+        behavior: Some(std::sync::Arc::new(
+            cfcore::engine::behavior::BehaviorModels::builtin(),
+        )),
+        ..Config::default()
+    };
+    check_goldens(
+        "testdata/golden/scenarios/behavior/input/deals.csv",
+        "testdata/golden/scenarios/behavior",
+        &cfg,
+        8,
+    );
+}
+
 fn check_goldens(deals_file: &str, golden_rel: &str, cfg: &Config, min_files: usize) {
     let deals = parse_deals(Cursor::new(
         std::fs::read_to_string(repo_path(deals_file)).expect("файл сделок"),
