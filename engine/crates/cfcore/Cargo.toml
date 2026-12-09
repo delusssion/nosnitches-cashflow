@@ -3,6 +3,7 @@ name = "cfcore"
 description = "Расчётное ядро калькулятора денежных потоков (контракт — docs/CONTRACT.md)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 chrono.workspace = true

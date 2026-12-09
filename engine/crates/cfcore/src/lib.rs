@@ -35,6 +35,7 @@ pub mod daycount;
 pub mod engine;
 pub mod io;
 pub mod model;
+pub mod moex;
 pub mod rates;
 pub mod validate;
 

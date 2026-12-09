@@ -130,6 +130,21 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         output: Option<PathBuf>,
     },
+    /// Прогноз индикатора из G-кривой MOEX команды 2 (moex.csv QuantumTeam) → кривые формата 2б (H14)
+    MoexCurves {
+        /// Экспорт QuantumTeam: trade_date,scenario,tenor_years,rate (ставка — годовая эффективная, доли)
+        #[arg(long, value_name = "FILE")]
+        moex: PathBuf,
+        /// Куда записать curves.csv (indicator,date,rate,scenario)
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// Код индикатора в выходе
+        #[arg(long, default_value = "CBKEY1M")]
+        indicator: String,
+        /// Горизонт прогноза, месяцев (по точке на месяц)
+        #[arg(long, default_value_t = 360)]
+        months: u32,
+    },
     /// Сценарный анализ «Что-если» с красивым цветным diff в консоли
     Scenario {
         /// Файл сделок
@@ -214,6 +229,12 @@ fn main() -> Result<()> {
             export,
         } => inspect(&deals, &deal_id, export.as_deref()),
         Command::Convert { input, output } => convert(&input, output.as_deref()),
+        Command::MoexCurves {
+            moex,
+            out,
+            indicator,
+            months,
+        } => moex_curves(&moex, &out, &indicator, months),
         Command::Scenario {
             deals,
             rates,
@@ -241,6 +262,31 @@ fn main() -> Result<()> {
             load_behavior(behavior, behavior_models.as_deref())?,
         ),
     }
+}
+
+/// H14: G-кривая MOEX по сценариям → ступенчатый прогноз индикатора (формат 2б).
+fn moex_curves(moex: &Path, out: &Path, indicator: &str, months: u32) -> Result<()> {
+    let f = File::open(moex).with_context(|| format!("открытие {}", moex.display()))?;
+    let curves =
+        cfcore::moex::parse_moex(f).map_err(|e| anyhow!("кривая MOEX {}: {e}", moex.display()))?;
+    std::fs::write(out, cfcore::moex::to_curves_csv(&curves, indicator, months))
+        .with_context(|| format!("запись {}", out.display()))?;
+    for (scenario, c) in &curves {
+        let fw = c.monthly_forwards(months.min(12));
+        println!(
+            "{scenario:<14} дата торгов {} · узлов {:>2} · форвард 1-го месяца {:.4} · через год {:.4}",
+            c.trade_date,
+            c.points.len(),
+            fw.first().map_or(f64::NAN, |p| p.1),
+            fw.last().map_or(f64::NAN, |p| p.1),
+        );
+    }
+    println!(
+        "Готово: {} ({} сценариев × {months} мес.)",
+        out.display(),
+        curves.len()
+    );
+    Ok(())
 }
 
 /// H13: реестр моделей досрочек — встроенный, дополненный файлом, или `None`.
