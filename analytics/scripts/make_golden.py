@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference"))
 import csv  # noqa: E402
 
 from cf_reference import (  # noqa: E402
+    BEHAVIOR_BUILTIN,
     DealError,
     Scenario,
     generate_with_warnings,
@@ -63,6 +64,12 @@ SCENARIOS = {
         "deals": {i: "" for i in (1, 22, 25, 30, 35, 42, 47, 53)},
         "scenario": Scenario(shift_bp=200),
         "run": "cfgen run --deals input/deals.csv --rates ../../../rates/key_rate.csv --shift-bp 200 --out-dir out",
+    },
+    "behavior": {
+        "about": "досрочки по поведенческим моделям behavior_model_cd, встроенные доли, потолок 2 %/мес (H13)",
+        "deals": {i: "" for i in (3, 4, 9, 15, 18, 23, 47, 48)},
+        "scenario": Scenario(behavior=BEHAVIOR_BUILTIN),
+        "run": "cfgen run --deals input/deals.csv --rates ../../../rates/key_rate.csv --behavior --out-dir out",
     },
 }
 

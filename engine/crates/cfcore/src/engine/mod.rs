@@ -12,6 +12,7 @@
 //! алгоритму дискриминатора; последнее событие тела — `close_payment`.
 
 pub mod ann;
+pub mod behavior;
 pub mod float;
 pub mod rgm;
 pub mod simple;
@@ -415,6 +416,12 @@ fn run_timeline(deal: &Deal, rates: &RateBook, cfg: &Config) -> Vec<Event> {
             *prepay_map.entry(*d).or_insert(0.0) += a;
         }
     }
+    // H13: модель досрочек — только если явного графика досрочек нет
+    let behavior_smm = match &cfg.behavior {
+        Some(models) if deal.prepayment_schedule.is_empty() => models.monthly_rate(deal),
+        _ => None,
+    };
+    let mut behavior_prev = report;
 
     // 2. Состояние на дату расчёта (§4.2, §6.2).
     let (mut rate, mut base) = client_leg_at(deal, rates, cfg, &repricing_all, report);
@@ -466,7 +473,15 @@ fn run_timeline(deal: &Deal, rates: &RateBook, cfg: &Config) -> Vec<Event> {
     // дня задаёт H12, поэтому шаг вызывается из двух точек цикла.
     macro_rules! prepay_step {
         ($p:ident) => {
-            if let Some(&prepay_raw) = prepay_map.get(&$p) {
+            let model_raw = match behavior_smm {
+                Some(smm) if $p < maturity && interest_future.binary_search(&$p).is_ok() => {
+                    let months = (($p - behavior_prev).num_days() as f64) * 12.0 / 365.0;
+                    behavior_prev = $p;
+                    Some(balance.abs() * behavior::period_share(smm, months))
+                }
+                _ => None,
+            };
+            if let Some(prepay_raw) = prepay_map.get(&$p).copied().or(model_raw) {
                 let amount = f64::max(0.0, f64::min(prepay_raw.abs(), balance.abs()))
                     * (1.0_f64.copysign(balance));
                 if amount.abs() > 1e-9 {
@@ -1178,5 +1193,35 @@ mod tests {
         assert_eq!(nov.len(), 1);
         assert_eq!(nov[0].payment_dttm, d("2022-11-25"));
         assert!((nov[0].amount - 300_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn behavior_model_prepays_monthly_unless_explicit_schedule() {
+        use std::sync::Arc;
+        let mut c = cfg();
+        c.behavior = Some(Arc::new(behavior::BehaviorModels::builtin()));
+        let mut dl = monthly_rgm("2023-04-20");
+        dl.behavior_model_cd = Some("PREPAYMENT_CONSUMER".into());
+        let (ev, _) = build_cashflow(&dl, &RateBook::new(), &c);
+        let pre: Vec<&Event> = ev
+            .iter()
+            .filter(|e| e.payment_type == PaymentType::Prepayment)
+            .collect();
+        assert_eq!(
+            pre.len(),
+            7,
+            "по одной в каждую дату процентов до погашения"
+        );
+        assert!(pre.iter().all(|e| e.amount > 0.0
+            && e.amount <= e.principal_before * behavior::H13_MAX_MONTHLY_PREPAY * 1.1));
+        assert_eq!(ev.last().unwrap().principal_after, 0.0);
+
+        dl.prepayment_schedule = vec![(d("2022-11-25"), 1_000.0)];
+        let (ev, _) = build_cashflow(&dl, &RateBook::new(), &c);
+        let n = ev
+            .iter()
+            .filter(|e| e.payment_type == PaymentType::Prepayment)
+            .count();
+        assert_eq!(n, 1, "явный график досрочек отключает модель");
     }
 }

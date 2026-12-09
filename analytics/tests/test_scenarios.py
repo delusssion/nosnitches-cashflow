@@ -86,3 +86,32 @@ def test_scenario_golden_up_to_date(name, tmp_path):
         write_events(path, generate(deal, KEY_RATE, REPORT, spec["scenario"]))
         golden = GOLDEN_DIR / "scenarios" / name / f"deal_{i}.csv"
         assert path.read_text(encoding="utf-8") == golden.read_text(encoding="utf-8"), (name, i)
+
+
+@pytest.mark.parametrize("i", sorted(SCENARIOS["behavior"]["deals"]))
+def test_behavior_prepayments_capped_and_keep_term(i):
+    from cf_reference import BEHAVIOR_BUILTIN, H13_MAX_MONTHLY_PREPAY
+
+    deal = input_deals("behavior")[i]
+    events = generate(deal, KEY_RATE, REPORT, Scenario(behavior=BEHAVIOR_BUILTIN))
+    pre = [e for e in events if e["payment_type"] == "prepayment"]
+    assert pre, "модель должна дать досрочки"
+    prev = REPORT
+    for e in pre:
+        months = (e["payment_dttm"] - prev).days * 12 / 365
+        prev = e["payment_dttm"]
+        cap = 1 - (1 - H13_MAX_MONTHLY_PREPAY) ** months
+        assert abs(e["amount"]) <= abs(e["principal_before"]) * cap + 1e-9
+    body = [e for e in events if e["payment_type"] in BODY]
+    assert sum(e["amount"] for e in body) == pytest.approx(float(deal["current_principal_amt"]), abs=1e-6)
+    assert body[-1]["payment_type"] == "close_payment"
+    assert body[-1]["payment_dttm"] == dt.date.fromisoformat(deal["maturity_dttm"])
+
+
+def test_behavior_skipped_when_explicit_schedule():
+    from cf_reference import BEHAVIOR_BUILTIN
+
+    deal = input_deals("prepay")[1]  # есть prepayment_schedule — модель не применяется
+    a = generate(deal, KEY_RATE, REPORT)
+    b = generate(deal, KEY_RATE, REPORT, Scenario(behavior=BEHAVIOR_BUILTIN))
+    assert a == b

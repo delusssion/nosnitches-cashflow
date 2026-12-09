@@ -289,8 +289,10 @@ pub struct Config {
     pub event_on_report_date_is_past: bool,
     /// H9: расхождение явного графика тела с остатком уходит в close_payment.
     pub schedule_gap_to_close_payment: bool,
-    /// Ограничение: схлопывание регулярного платежа тела перед maturity_dttm, если они в одном месяце.
+    /// H11: в каждом календарном месяце не больше одной плановой даты тела.
     pub clamp_principal_monthly: bool,
+    /// H13: поведенческие модели досрочек по `behavior_model_cd`; `None` — выключены.
+    pub behavior: Option<std::sync::Arc<crate::engine::behavior::BehaviorModels>>,
 }
 
 impl Default for Config {
@@ -300,6 +302,7 @@ impl Default for Config {
             event_on_report_date_is_past: true,
             schedule_gap_to_close_payment: true,
             clamp_principal_monthly: false,
+            behavior: None,
         }
     }
 }

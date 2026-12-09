@@ -38,7 +38,9 @@ cfgen scenario --deals ../testdata/deals/test_deals.csv --rates ../testdata/rate
 | `--chunk` | 4096 | сделок в пачке: столько читается, считается и пишется за раз — память ограничена пачкой |
 | `--shift-bp` | 0 | сдвиг будущих значений индикатора, б.п. (H3, стресс-сценарий) |
 | `--report-date` | из сделки | дата расчёта для всех сделок |
-| `--clamp-monthly` | выкл. | не больше одного платежа тела в месяц |
+| `--clamp-monthly` | выкл. | не больше одного планового платежа тела в месяц (H11); без флага — warning `DUPLICATE_PRINCIPAL_IN_MONTH` |
+| `--behavior` | выкл. | досрочки по поведенческим моделям `behavior_model_cd` (H13): встроенные доли, потолок 2 %/мес |
+| `--behavior-models FILE` | — | своя таблица моделей `behavior_model_cd,monthly_rate` поверх встроенной; включает `--behavior` |
 | `--summary FILE` | — | сводка прогона в JSON: сделки, события, время, сделок/с |
 | `--format` | `csv` | формат вывода cashflow: `csv` или `ndjson` (по одной JSON-строке на событие) |
 | `--curves FILE` | — | кривые прогноза индикатора от команды 2: после даты расчёта вместо H3 |
@@ -50,7 +52,14 @@ cfgen scenario --deals ../testdata/deals/test_deals.csv --rates ../testdata/rate
 cfgen run --deals deals.csv --rates key_rate.csv --curves curves.csv --scenario stress --out-dir out_stress
 ```
 
-Досрочные погашения — необязательная колонка `prepayment_schedule` в файле сделок (`дата,сумма` через пробел).
+Досрочные погашения — необязательная колонка `prepayment_schedule` в файле сделок (`дата,сумма` через пробел). В дату планового тела досрочка идёт после него (H12).
+
+Поведенческие модели (`--behavior`, H13): у сделки без `prepayment_schedule` в каждую будущую дату процентов до погашения — досрочка `остаток × (1 − (1 − s)^m)`, `s` — доля модели в месяц (не больше 2 %), `m` — месяцев с прошлой такой даты. Встроенные доли: `PREPAYMENT_CONSUMER` 1,5 %, `_MORTGAGE` 1,0 %, `_AUTO` 1,2 %, `_MR8_CRED` 0,5 %, `_MR8_DEP` 0,8 % — гипотеза до ответа экспертов (Q29). Новая модель в коде — тип с трейтом `cfcore::engine::behavior::BehaviorModel`, зарегистрированный под своим кодом.
+
+```bash
+cfgen run --deals deals.csv --rates key_rate.csv --behavior --out-dir out_behavior
+cfgen scenario --deals ../testdata/deals/test_deals.csv --rates ../testdata/rates/key_rate.csv --deal-id 47 --behavior
+```
 
 ## Как подключить (команда 3)
 
