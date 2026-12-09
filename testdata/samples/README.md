@@ -11,7 +11,7 @@
 
 ## engine/
 
-Реальный вывод движка `cfgen run` по 55 тестовым сделкам (`testdata/deals/test_deals.csv`, ключевая ставка `testdata/rates/key_rate.csv`), движок на коммите `884910e`: `cashflow.csv` и `errors.csv`. Тоже не эталон — это то, что сверяется с эталонами на экране «Сверка» (кнопка «Движок против эталонов»).
+Реальный вывод движка `cfgen run` по 55 тестовым сделкам (`testdata/deals/test_deals.csv`, ключевая ставка `testdata/rates/key_rate.csv`), движок на коммите `7b2acd2` (досрочка после планового тела H12, предупреждения `DUPLICATE_PRINCIPAL_IN_MONTH`): `cashflow.csv` и `errors.csv`. Тоже не эталон — это то, что сверяется с эталонами на экране «Сверка» (кнопка «Движок против эталонов»).
 
 ## scenario/
 
