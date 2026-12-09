@@ -25,7 +25,7 @@ use crate::dates;
 use crate::daycount::year_fraction;
 use crate::model::{
     Config, DayConvention, Deal, DealError, Discriminator, Event, PaymentType, PeriodCd, RateType,
-    Severity, Stream,
+    Severity, Stream, H12_PREPAYMENT_AFTER_SCHEDULED,
 };
 use crate::rates::RateBook;
 use crate::validate;
@@ -33,11 +33,14 @@ use crate::validate;
 /// Расчёт кэшфлоу одной сделки: клиентский поток + субсидия (§7), сортировка
 /// по дате и рангу события в дату, сквозная нумерация `event_order`.
 pub fn build_cashflow(deal: &Deal, rates: &RateBook, cfg: &Config) -> (Vec<Event>, Vec<DealError>) {
-    let errors = validate::validate(deal);
+    let mut errors = validate::validate(deal);
     if errors.iter().any(|e| e.severity == Severity::Error) {
         return (Vec::new(), errors);
     }
     let mut events = run_timeline(deal, rates, cfg);
+    if let Some(w) = duplicate_principal_warning(deal, &events) {
+        errors.push(w);
+    }
     events.extend(subsidy::build(deal, rates, cfg, &events));
     events.sort_by(|a, b| {
         a.payment_dttm.cmp(&b.payment_dttm).then(
@@ -50,6 +53,59 @@ pub fn build_cashflow(deal: &Deal, rates: &RateBook, cfg: &Config) -> (Vec<Event
         e.event_order = i as u32 + 1;
     }
     (events, errors)
+}
+
+/// §5.5: больше одного планового платежа тела (principal/close) в календарном
+/// месяце. Досрочки не считаются — их инициирует клиент, а не график.
+fn duplicate_principal_warning(deal: &Deal, events: &[Event]) -> Option<DealError> {
+    use chrono::Datelike;
+    let months: Vec<(i32, u32)> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.payment_type,
+                PaymentType::PrincipalPayment | PaymentType::ClosePayment
+            )
+        })
+        .map(|e| (e.payment_dttm.year(), e.payment_dttm.month()))
+        .collect();
+    let dup: Vec<(i32, u32)> = months
+        .windows(2)
+        .filter(|w| w[0] == w[1])
+        .map(|w| w[0])
+        .collect();
+    let &(y, m) = dup.first()?;
+    let mut uniq = dup.clone();
+    uniq.dedup();
+    Some(DealError {
+        deal_id: deal.deal_id.clone(),
+        severity: Severity::Warning,
+        code: crate::model::codes::DUPLICATE_PRINCIPAL_IN_MONTH,
+        field: if deal.discriminator == Discriminator::Simple {
+            "principal_payment"
+        } else {
+            "regular_payment_rule_period_cd"
+        },
+        message: format!(
+            "несколько платежей тела в месяце {y:04}-{m:02} (месяцев с повтором: {}); схлопывает --clamp-monthly (H11)",
+            uniq.len()
+        ),
+    })
+}
+
+/// H11: в каждом календарном месяце остаётся одна — последняя — дата тела.
+/// Вход отсортирован; дата погашения как последняя в своём месяце сохраняется.
+fn keep_last_in_month(dates: Vec<NaiveDate>) -> Vec<NaiveDate> {
+    use chrono::Datelike;
+    let ym = |d: &NaiveDate| (d.year(), d.month());
+    let mut out: Vec<NaiveDate> = Vec::with_capacity(dates.len());
+    for d in dates {
+        if out.last().is_some_and(|l| ym(l) == ym(&d)) {
+            out.pop();
+        }
+        out.push(d);
+    }
+    out
 }
 
 // ---------- даты (§2) ----------------------------------------------------------------------
@@ -106,15 +162,14 @@ fn principal_dates_all(deal: &Deal, interest_all: &[NaiveDate], cfg: &Config) ->
         Some(PeriodCd::EndDate) => Vec::new(),
         None => interest_all.to_vec(),
     };
-    if cfg.clamp_principal_monthly {
-        use chrono::Datelike;
-        dates.retain(|d| {
-            !(d.year() == deal.maturity_dttm.year() && d.month() == deal.maturity_dttm.month())
-        });
-    }
     dates.push(deal.maturity_dttm);
     dates.retain(|d| *d <= deal.maturity_dttm);
-    sorted_unique(dates)
+    let dates = sorted_unique(dates);
+    if cfg.clamp_principal_monthly {
+        keep_last_in_month(dates)
+    } else {
+        dates
+    }
 }
 
 /// Все даты пересмотра ставки клиента (§2.1): явный список ∪ правило.
@@ -330,7 +385,20 @@ fn run_timeline(deal: &Deal, rates: &RateBook, cfg: &Config) -> Vec<Event> {
             let mut dates: Vec<NaiveDate> =
                 planned.keys().copied().filter(|d| *d <= maturity).collect();
             dates.push(maturity);
-            sorted_unique(dates)
+            let dates = sorted_unique(dates);
+            if cfg.clamp_principal_monthly {
+                // H11: суммы дат, выпавших из месяца, переходят на оставшуюся дату
+                let kept = keep_last_in_month(dates);
+                let mut merged: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+                for (d, a) in std::mem::take(&mut planned) {
+                    let to = kept[kept.partition_point(|k| *k < d).min(kept.len() - 1)];
+                    *merged.entry(to).or_insert(0.0) += a;
+                }
+                planned = merged;
+                kept
+            } else {
+                dates
+            }
         }
         _ => principal_dates_all(deal, &interest_all, cfg)
             .into_iter()
@@ -394,6 +462,66 @@ fn run_timeline(deal: &Deal, rates: &RateBook, cfg: &Config) -> Vec<Event> {
     let mut rate_used: f64;
     let mut base_used: Option<f64>;
 
+    // Досрочка в дату p (H10). Её место относительно планового тела того же
+    // дня задаёт H12, поэтому шаг вызывается из двух точек цикла.
+    macro_rules! prepay_step {
+        ($p:ident) => {
+            if let Some(&prepay_raw) = prepay_map.get(&$p) {
+                let amount = f64::max(0.0, f64::min(prepay_raw.abs(), balance.abs()))
+                    * (1.0_f64.copysign(balance));
+                if amount.abs() > 1e-9 {
+                    let closes = (balance - amount).abs() < 1e-9;
+                    let after = if closes { 0.0 } else { balance - amount };
+                    events.push(mk_event(
+                        $p,
+                        PaymentType::Prepayment,
+                        Stream::Client,
+                        amount,
+                        balance,
+                        after,
+                        rate_used,
+                        base_used,
+                        None,
+                        conv,
+                    ));
+                    balance = after;
+
+                    if closes && accrued != 0.0 {
+                        events.push(mk_event(
+                            $p,
+                            PaymentType::InterestPayment,
+                            Stream::Client,
+                            accrued,
+                            balance,
+                            balance,
+                            rate_used,
+                            base_used,
+                            Some((last_interest, $p)),
+                            conv,
+                        ));
+                        accrued = 0.0;
+                    }
+
+                    // оставшиеся даты тела: плановая дата p входит в них, только
+                    // если её платёж ещё впереди (досрочка раньше тела, !H12)
+                    let n_rem = principal_future
+                        .iter()
+                        .filter(|d| **d > $p || (!H12_PREPAYMENT_AFTER_SCHEDULED && **d == $p))
+                        .count();
+                    if deal.discriminator == Discriminator::Ann && n_rem > 0 {
+                        ann_payment = annuity(balance, rate, months, n_rem);
+                    } else if deal.discriminator == Discriminator::Rgm && n_rem > 0 {
+                        rgm_share = balance / n_rem as f64;
+                    }
+
+                    if balance == 0.0 {
+                        break;
+                    }
+                }
+            }
+        };
+    }
+
     for p in points {
         // 3.1 начисление на отрезке [cursor, p)
         accrued += balance * rate * tau(cursor, p);
@@ -440,56 +568,9 @@ fn run_timeline(deal: &Deal, rates: &RateBook, cfg: &Config) -> Vec<Event> {
             last_interest = p;
         }
 
-        // 3.4 досрочное погашение (prepayment)
-        if let Some(&prepay_raw) = prepay_map.get(&p) {
-            let amount = f64::max(0.0, f64::min(prepay_raw.abs(), balance.abs()))
-                * (1.0_f64.copysign(balance));
-            if amount.abs() > 1e-9 {
-                let closes = (balance - amount).abs() < 1e-9;
-                let after = if closes { 0.0 } else { balance - amount };
-                events.push(mk_event(
-                    p,
-                    PaymentType::Prepayment,
-                    Stream::Client,
-                    amount,
-                    balance,
-                    after,
-                    rate_used,
-                    base_used,
-                    None,
-                    conv,
-                ));
-                balance = after;
-
-                if closes && accrued != 0.0 {
-                    events.push(mk_event(
-                        p,
-                        PaymentType::InterestPayment,
-                        Stream::Client,
-                        accrued,
-                        balance,
-                        balance,
-                        rate_used,
-                        base_used,
-                        Some((last_interest, p)),
-                        conv,
-                    ));
-                    accrued = 0.0;
-                }
-
-                // Досрочка идёт раньше планового тела того же дня (порядок событий):
-                // если в дату p ещё будет плановый платёж, он входит в оставшиеся.
-                let n_rem = principal_future.iter().filter(|d| **d >= p).count();
-                if deal.discriminator == Discriminator::Ann && n_rem > 0 {
-                    ann_payment = annuity(balance, rate, months, n_rem);
-                } else if deal.discriminator == Discriminator::Rgm && n_rem > 0 {
-                    rgm_share = balance / n_rem as f64;
-                }
-
-                if balance == 0.0 {
-                    break;
-                }
-            }
+        // 3.4 досрочное погашение до планового тела (H12 выключена)
+        if !H12_PREPAYMENT_AFTER_SCHEDULED {
+            prepay_step!(p);
         }
 
         // 3.5 погашение тела
@@ -546,6 +627,11 @@ fn run_timeline(deal: &Deal, rates: &RateBook, cfg: &Config) -> Vec<Event> {
             if balance == 0.0 {
                 break;
             }
+        }
+
+        // 3.5а досрочное погашение после планового тела (H12)
+        if H12_PREPAYMENT_AFTER_SCHEDULED {
+            prepay_step!(p);
         }
 
         // 3.6 ANN: пересчёт платежа после пересмотра ставки (H7)
@@ -982,5 +1068,115 @@ mod tests {
         assert_eq!(april_clamped[0].payment_dttm, d("2023-04-30"));
         assert_eq!(april_clamped[0].payment_type, PaymentType::ClosePayment);
         assert_eq!(ev_clamped.last().unwrap().principal_after, 0.0);
+    }
+
+    fn monthly_rgm(maturity: &str) -> Deal {
+        let mut dl = deal();
+        dl.discriminator = Discriminator::Rgm;
+        dl.maturity_dttm = d(maturity);
+        dl.regular_payment_rule = PaymentRule {
+            start_dttm: Some(d("2022-08-20")),
+            period_cd: Some(PeriodCd::Months(1)),
+            day_num: Some(20),
+        };
+        dl
+    }
+
+    #[test]
+    fn h12_prepayment_after_scheduled_principal_same_day() {
+        let mut dl = monthly_rgm("2023-04-30");
+        let (plain, _) = build_cashflow(&dl, &RateBook::new(), &cfg());
+        dl.prepayment_schedule = vec![(d("2022-11-20"), 100_000.0)];
+        let (ev, _) = build_cashflow(&dl, &RateBook::new(), &cfg());
+        let day: Vec<&Event> = ev
+            .iter()
+            .filter(|e| e.payment_dttm == d("2022-11-20"))
+            .collect();
+        let pos = |t: PaymentType| day.iter().position(|e| e.payment_type == t).unwrap();
+        assert!(pos(PaymentType::PrincipalPayment) < pos(PaymentType::Prepayment));
+        // плановое тело дня — по старой доле: досрочка его не трогает
+        let planned = |ev: &[Event]| {
+            ev.iter()
+                .find(|e| {
+                    e.payment_dttm == d("2022-11-20")
+                        && e.payment_type == PaymentType::PrincipalPayment
+                })
+                .unwrap()
+                .amount
+        };
+        assert!((planned(&ev) - planned(&plain)).abs() < 1e-9);
+        // остаток после досрочки делится на даты строго позже 20.11: 12.20 … 04.20 + 04.30
+        let pre = day[pos(PaymentType::Prepayment)];
+        let next = ev
+            .iter()
+            .find(|e| {
+                e.payment_dttm == d("2022-12-20") && e.payment_type == PaymentType::PrincipalPayment
+            })
+            .unwrap();
+        assert!((next.amount - pre.principal_after / 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn duplicate_principal_in_month_warning_ignores_prepayments() {
+        let (_, errs) = build_cashflow(&monthly_rgm("2023-04-30"), &RateBook::new(), &cfg());
+        assert!(errs.iter().any(
+            |e| e.code == crate::model::codes::DUPLICATE_PRINCIPAL_IN_MONTH
+                && e.severity == Severity::Warning
+                && e.message.contains("2023-04")
+        ));
+
+        // погашение 20-го: в каждом месяце одно тело; досрочка в том же месяце не в счёт
+        let mut dl = monthly_rgm("2023-04-20");
+        dl.prepayment_schedule = vec![(d("2022-11-25"), 100_000.0)];
+        let (_, errs) = build_cashflow(&dl, &RateBook::new(), &cfg());
+        assert!(errs.is_empty(), "{errs:?}");
+
+        let mut c = cfg();
+        c.clamp_principal_monthly = true;
+        let (_, errs) = build_cashflow(&monthly_rgm("2023-04-30"), &RateBook::new(), &c);
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn clamp_monthly_applies_to_every_month_and_simple_schedule() {
+        use chrono::Datelike;
+        let one_per_month = |ev: &[Event]| {
+            let m: Vec<(i32, u32)> = ev
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.payment_type,
+                        PaymentType::PrincipalPayment | PaymentType::ClosePayment
+                    )
+                })
+                .map(|e| (e.payment_dttm.year(), e.payment_dttm.month()))
+                .collect();
+            m.windows(2).all(|w| w[0] != w[1])
+        };
+        let mut c = cfg();
+        c.clamp_principal_monthly = true;
+
+        // RGM каждые 15 дней: без флага по 2 тела в месяц, с флагом — одно
+        let mut dl = monthly_rgm("2023-02-28");
+        dl.regular_payment_rule.period_cd = Some(PeriodCd::Days(15));
+        dl.regular_payment_rule.day_num = None;
+        let (ev, _) = build_cashflow(&dl, &RateBook::new(), &cfg());
+        assert!(!one_per_month(&ev));
+        let (ev, _) = build_cashflow(&dl, &RateBook::new(), &c);
+        assert!(one_per_month(&ev));
+        assert_eq!(ev.last().unwrap().principal_after, 0.0);
+
+        // SIMPLE: две даты графика в ноябре — сумма переходит на последнюю
+        let mut s = deal();
+        s.principal_payment = vec![(d("2022-11-10"), 100_000.0), (d("2022-11-25"), 200_000.0)];
+        let (ev, _) = build_cashflow(&s, &RateBook::new(), &c);
+        assert!(one_per_month(&ev));
+        let nov: Vec<&Event> = ev
+            .iter()
+            .filter(|e| e.payment_type == PaymentType::PrincipalPayment)
+            .collect();
+        assert_eq!(nov.len(), 1);
+        assert_eq!(nov[0].payment_dttm, d("2022-11-25"));
+        assert!((nov[0].amount - 300_000.0).abs() < 1e-9);
     }
 }

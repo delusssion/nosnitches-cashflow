@@ -30,11 +30,22 @@ def test_prepay_invariants(i):
     assert body[-1]["payment_type"] == "close_payment"
     assert body[-1]["payment_dttm"] == dt.date.fromisoformat(deal["maturity_dttm"])
     assert body[-1]["principal_after"] == 0
-    # досрочка в один день с плановым телом — раньше него
+    # H12: досрочка в один день с плановым телом — после него
     order = [(e["payment_dttm"], e["payment_type"]) for e in events]
     for k, (d, t) in enumerate(order):
-        if t == "prepayment" and k + 1 < len(order) and order[k + 1][0] == d:
-            assert order[k + 1][1] in ("principal_payment", "close_payment")
+        if t == "prepayment" and k > 0 and order[k - 1][0] == d:
+            assert order[k - 1][1] != "close_payment"
+
+
+def test_prepay_after_scheduled_principal_same_day():
+    events = generate(input_deals("prepay")[22], KEY_RATE, REPORT)  # RGM, досрочка 20.11 = дата тела
+    day = [e for e in events if e["payment_dttm"] == dt.date(2022, 11, 20)]
+    types = [e["payment_type"] for e in day]
+    assert types.index("principal_payment") < types.index("prepayment")
+    plain = generate(input_deals("prepay")[22] | {"prepayment_schedule": ""}, KEY_RATE, REPORT)
+    same = [e for e in plain if e["payment_dttm"] == dt.date(2022, 11, 20) and e["payment_type"] == "principal_payment"]
+    # плановое тело дня считается по старой доле, досрочка пересчитывает следующие
+    assert day[types.index("principal_payment")]["amount"] == pytest.approx(same[0]["amount"])
 
 
 def test_prepay_lowers_interest_and_subsidy_base():
