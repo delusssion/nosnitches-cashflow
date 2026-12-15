@@ -5,6 +5,7 @@ import { DealPage } from './pages/DealPage';
 import { PortfolioPage } from './pages/PortfolioPage';
 import { RatesPage } from './pages/RatesPage';
 import { ScenarioPage } from './pages/ScenarioPage';
+import { StressPage } from './pages/StressPage';
 
 export const routes: RouteObject[] = [
   {
@@ -16,6 +17,7 @@ export const routes: RouteObject[] = [
       { path: 'deal/:id', element: <DealPage /> },
       { path: 'compare', element: <ComparePage /> },
       { path: 'scenario', element: <ScenarioPage /> },
+      { path: 'stress', element: <StressPage /> },
       { path: 'rates', element: <RatesPage /> },
     ],
   },

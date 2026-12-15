@@ -37,6 +37,7 @@ pub mod io;
 pub mod model;
 pub mod moex;
 pub mod rates;
+pub mod stress;
 pub mod validate;
 
 pub use model::{Config, Deal, DealError, Discriminator, Event, Severity, Stream};

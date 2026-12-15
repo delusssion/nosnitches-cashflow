@@ -96,6 +96,21 @@ enum Command {
         /// H13: своя таблица моделей CSV «behavior_model_cd,monthly_rate»; включает --behavior
         #[arg(long, value_name = "FILE")]
         behavior_models: Option<PathBuf>,
+        /// Стресс-сценарий довыдачи новых сделок по 12 месячным бакетам (JSON)
+        #[arg(long, value_name = "FILE")]
+        new_business: Option<PathBuf>,
+    },
+    /// Сгенерировать CSV сделок (формат 1) из JSON-плана новых выдач по 12 бакетам
+    NewBusiness {
+        /// JSON-конфиг новых выдач (buckets)
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        /// Дата расчёта (YYYY-MM-DD)
+        #[arg(long, value_name = "YYYY-MM-DD", default_value = "2022-08-31")]
+        report_date: String,
+        /// Куда записать CSV сделок (формат 1)
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
     },
     /// Сверить результат с эталонами: допуск 0,01 ₽, остаток после последнего платежа 0
     Verify {
@@ -203,6 +218,7 @@ fn main() -> Result<()> {
             format,
             behavior,
             behavior_models,
+            new_business,
         } => run(&RunArgs {
             deals,
             rates,
@@ -217,7 +233,13 @@ fn main() -> Result<()> {
             scenario,
             format,
             behavior: load_behavior(behavior, behavior_models.as_deref())?,
+            new_business,
         }),
+        Command::NewBusiness {
+            config,
+            report_date,
+            out,
+        } => new_business_cmd(&config, &report_date, &out),
         Command::Verify {
             result,
             golden_dir,
@@ -1263,6 +1285,27 @@ struct RunArgs {
     scenario: Option<String>,
     format: OutputFormat,
     behavior: Option<Arc<BehaviorModels>>,
+    new_business: Option<PathBuf>,
+}
+
+fn new_business_cmd(config: &Path, report_date: &str, out: &Path) -> Result<()> {
+    let report = parse_report_date(report_date)?;
+    let f = File::open(config).with_context(|| format!("открытие {}", config.display()))?;
+    let specs = cfcore::stress::parse_new_business(f).map_err(|e| anyhow!("{e}"))?;
+    let deals = cfcore::stress::expand_new_business(report, &specs).map_err(|e| anyhow!("{e}"))?;
+    let csv = cfcore::stress::deals_to_csv(&deals).map_err(|e| anyhow!("{e}"))?;
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(out, csv).with_context(|| format!("запись {}", out.display()))?;
+    println!(
+        "Сгенерировано {} новых сделок (12 бакетов) → {}",
+        deals.len(),
+        out.display()
+    );
+    Ok(())
 }
 
 /// Сводка прогона (`--summary`).
@@ -1372,26 +1415,58 @@ fn run(args: &RunArgs) -> Result<()> {
                 .with_context(|| format!("чтение сделок {}", args.deals.display()))?,
         )
     };
+    let new_business_specs = match &args.new_business {
+        Some(path) => {
+            let f = File::open(path).with_context(|| format!("открытие {}", path.display()))?;
+            Some(cfcore::stress::parse_new_business(f).map_err(|e| anyhow!("{e}"))?)
+        }
+        None => None,
+    };
     let mut reader = DealReader::new(BufReader::with_capacity(1 << 20, input))
         .map_err(|e| anyhow!("{}: {e:?}", args.deals.display()))?;
     let (in_tx, in_rx) = sync_channel::<Vec<Result<Deal, DealError>>>(1);
     let chunk = args.chunk;
-    let read_thread = thread::spawn(move || loop {
-        let mut batch = Vec::with_capacity(chunk);
-        while batch.len() < chunk {
-            match reader.next_deal() {
-                Some(mut item) => {
-                    if let (Ok(deal), Some(d)) = (&mut item, report_override) {
-                        deal.report_dttm = d;
+    let read_thread = thread::spawn(move || {
+        let mut inferred_report = report_override;
+        loop {
+            let mut batch = Vec::with_capacity(chunk);
+            while batch.len() < chunk {
+                match reader.next_deal() {
+                    Some(mut item) => {
+                        if let Ok(deal) = &mut item {
+                            if let Some(d) = report_override {
+                                deal.report_dttm = d;
+                            }
+                            if inferred_report.is_none() {
+                                inferred_report = Some(deal.report_dttm);
+                            }
+                        }
+                        batch.push(item);
                     }
-                    batch.push(item);
+                    None => break,
                 }
-                None => break,
+            }
+            let last = batch.len() < chunk;
+            if !batch.is_empty() && in_tx.send(batch).is_err() {
+                return;
+            }
+            if last {
+                break;
             }
         }
-        let last = batch.len() < chunk;
-        if batch.is_empty() || in_tx.send(batch).is_err() || last {
-            break;
+        if let Some(specs) = new_business_specs {
+            let rep = inferred_report.unwrap_or_else(|| {
+                NaiveDate::from_ymd_opt(2022, 8, 31).expect("валидная дата по умолчанию")
+            });
+            if let Ok(nb_deals) = cfcore::stress::expand_new_business(rep, &specs) {
+                for nb_chunk in nb_deals.chunks(chunk) {
+                    let batch: Vec<Result<Deal, DealError>> =
+                        nb_chunk.iter().cloned().map(Ok).collect();
+                    if in_tx.send(batch).is_err() {
+                        break;
+                    }
+                }
+            }
         }
     });
 

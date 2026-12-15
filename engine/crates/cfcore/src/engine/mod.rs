@@ -418,10 +418,15 @@ fn run_timeline(deal: &Deal, rates: &RateBook, cfg: &Config) -> Vec<Event> {
     }
     // H13: модель досрочек — только если явного графика досрочек нет
     let behavior_smm = match &cfg.behavior {
-        Some(models) if deal.prepayment_schedule.is_empty() => models.monthly_rate(deal),
+        Some(models)
+            if deal.discriminator != Discriminator::Simple
+                && deal.prepayment_schedule.is_empty() =>
+        {
+            models.monthly_rate(deal)
+        }
         _ => None,
     };
-    let mut behavior_prev = report;
+    let mut behavior_prev = report.max(deal_date);
 
     // 2. Состояние на дату расчёта (§4.2, §6.2).
     let (mut rate, mut base) = client_leg_at(deal, rates, cfg, &repricing_all, report);
@@ -1223,5 +1228,21 @@ mod tests {
             .filter(|e| e.payment_type == PaymentType::Prepayment)
             .count();
         assert_eq!(n, 1, "явный график досрочек отключает модель");
+    }
+
+    #[test]
+    fn simple_deal_ignores_behavioral_prepayment() {
+        use std::sync::Arc;
+        let mut c = cfg();
+        c.behavior = Some(Arc::new(behavior::BehaviorModels::builtin()));
+        let mut dl = testing::base_deal();
+        dl.discriminator = Discriminator::Simple;
+        dl.regular_payment_rule.period_cd = Some(PeriodCd::EndDate);
+        dl.behavior_model_cd = Some("PREPAYMENT_AUTO".into());
+        let (ev, _) = build_cashflow(&dl, &RateBook::new(), &c);
+        assert!(
+            ev.iter().all(|e| e.payment_type != PaymentType::Prepayment),
+            "для SIMPLE поведенческие досрочки отключены (ответ эксперта 2026-12-14)"
+        );
     }
 }

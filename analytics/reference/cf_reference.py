@@ -491,9 +491,9 @@ def generate_with_warnings(
                          accrual_days=(acc[1] - acc[0]).days, year_frac=tau(acc[0], acc[1]))
         events.append(event)
 
-    # H13: модель досрочек — только у сделок без явного графика досрочек
+    # H13: модель досрочек — только у сделок ANN/RGM без явного графика досрочек
     smm = None
-    if scenario.behavior is not None and not prepay_raw.strip():
+    if scenario.behavior is not None and disc != "SIMPLE" and not prepay_raw.strip():
         smm = scenario.behavior.get(deal.get("behavior_model_cd") or "")
         smm = min(max(smm, 0.0), H13_MAX_MONTHLY_PREPAY) if smm else None
     behavior_prev = report

@@ -95,6 +95,9 @@ def test_behavior_prepayments_capped_and_keep_term(i):
     deal = input_deals("behavior")[i]
     events = generate(deal, KEY_RATE, REPORT, Scenario(behavior=BEHAVIOR_BUILTIN))
     pre = [e for e in events if e["payment_type"] == "prepayment"]
+    if deal["discriminator"] == "SIMPLE":
+        assert not pre, "у SIMPLE поведенческих досрочек нет"
+        return
     assert pre, "модель должна дать досрочки"
     prev = REPORT
     for e in pre:

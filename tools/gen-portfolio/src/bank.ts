@@ -172,7 +172,7 @@ export function makeBankDeal(
     regular_payment_rule_day_num:
       regularPeriod === "ENDDATE" ? "" : interestDay,
     product: spec.product,
-    behavior_model_cd: spec.behavior,
+    behavior_model_cd: discriminator === "SIMPLE" ? "" : spec.behavior,
     deal_report_dttm: reportDate,
   };
 

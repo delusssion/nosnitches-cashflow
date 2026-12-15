@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BANK_MIX, makeBankDeal } from "./bank.ts";
 import { DEAL_COLUMNS, makeDeal } from "./deal.ts";
+import { makeExpertDeal } from "./expert.ts";
 import { Rng } from "./random.ts";
 
 const REPORT = "2022-08-31";
@@ -118,7 +119,13 @@ test("профиль bank: доли продуктов, модели досро�
     const spec = BANK_MIX.spec[segment];
     const got = deals.filter((d) => d.product === spec.product);
     assert.ok(Math.abs(got.length / deals.length - w / total) < 0.01, segment);
-    assert.ok(got.every((d) => d.behavior_model_cd === spec.behavior));
+    assert.ok(
+      got.every(
+        (d) =>
+          d.behavior_model_cd ===
+          (d.discriminator === "SIMPLE" ? "" : spec.behavior),
+      ),
+    );
     const amt = got.map((d) => Math.abs(Number(d.start_principal_amt)));
     assert.ok(
       amt.every((a) => a >= spec.amount.min && a <= spec.amount.max),
@@ -139,4 +146,41 @@ test("профиль default не меняется от появления пр�
   const first = makeDeal(rng, 0, REPORT);
   assert.equal(first.deal_id, "SYN00000001");
   assert.equal(first.behavior_model_cd, undefined);
+});
+
+test("профиль expert: 60 % ANN (40 % из них 30-летние), 20 % SIMPLE, 20 % RGM", () => {
+  const rng = new Rng(42);
+  const deals = Array.from({ length: 50_000 }, (_, i) =>
+    makeExpertDeal(rng, i, REPORT),
+  );
+  const share = (f: (d: (typeof deals)[number]) => boolean) =>
+    deals.filter(f).length / deals.length;
+  const near = (v: number, target: number) =>
+    assert.ok(Math.abs(v - target) < 0.015, `${v} ≉ ${target}`);
+
+  const ann = deals.filter((d) => d.discriminator === "ANN");
+  near(ann.length / deals.length, 0.6);
+  near(
+    share((d) => d.discriminator === "SIMPLE"),
+    0.2,
+  );
+  near(
+    share((d) => d.discriminator === "RGM"),
+    0.2,
+  );
+  assert.ok(
+    ann.every((d) => Boolean(d.behavior_model_cd)),
+    "у всех ANN задана модель досрочки",
+  );
+  assert.ok(
+    deals
+      .filter((d) => d.discriminator === "SIMPLE")
+      .every((d) => d.behavior_model_cd === ""),
+    "у SIMPLE нет поведенческих досрочек",
+  );
+  const termYears = (d: (typeof deals)[number]) =>
+    Number(String(d.maturity_dttm).slice(0, 4)) -
+    Number(String(d.deal_dttm).slice(0, 4));
+  const ann30Share = ann.filter((d) => termYears(d) === 30).length / ann.length;
+  near(ann30Share, 0.4);
 });

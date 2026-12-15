@@ -10,10 +10,15 @@ import {
   makePrepayments,
   PREPAYMENT_COLUMN,
 } from "./deal.ts";
+import { makeExpertDeal } from "./expert.ts";
 import { Rng } from "./random.ts";
 
-/** Профили портфеля: default — доли задачи F7, bank — продуктовый портфель банка (1,5 млн у команды 3). */
-export const PROFILES = { default: makeDeal, bank: makeBankDeal } as const;
+/** Профили портфеля: default — доли задачи F7, bank — продуктовый портфель банка, expert — 60 % ANN (40 % из них 30-летние) / 20 % SIMPLE / 20 % RGM. */
+export const PROFILES = {
+  default: makeDeal,
+  bank: makeBankDeal,
+  expert: makeExpertDeal,
+} as const;
 export type Profile = keyof typeof PROFILES;
 
 export interface GenOptions {
