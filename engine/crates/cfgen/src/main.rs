@@ -13,10 +13,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use cfcore::engine::behavior::BehaviorModels;
 use cfcore::engine::build_cashflow;
 use cfcore::io::{
-    format_deal, format_deal_ndjson, parse_deals, read_curves, read_deals, read_rates,
-    write_errors_csv, DealReader, CASHFLOW_HEADER, DEAL_COLUMNS,
+    format_deal, format_deal_ndjson, parse_deals, read_curves, read_deals, read_rates, DealReader,
+    CASHFLOW_HEADER, DEAL_COLUMNS,
 };
-use cfcore::model::{Discriminator, PaymentType, RateType};
+use cfcore::model::{Discriminator, PaymentType, RateType, Stream};
 use cfcore::{generate, Config, Deal, DealError, Event, Severity};
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -350,8 +350,8 @@ fn scenario(
 
     if let Some(cp) = curves_path {
         if let Some(scen) = scenario_name {
-            if scen.eq_ignore_ascii_case("stress") {
-                // Если выбран stress — базой выступает base сценарий
+            if !scen.eq_ignore_ascii_case("base") {
+                // любой сценарий, кроме base, сравниваем с base из того же файла (если он там есть)
                 if let Ok(base_map) = read_curves(cp, Some("base")) {
                     base_book.set_forecasts(base_map);
                 }
@@ -648,8 +648,23 @@ fn scenario(
             format!("{GREEN}{BOLD}ДОСРОЧНОЕ ЗАКРЫТИЕ!{RESET}")
         }
     );
+    let final_balance = |evs: &[Event]| {
+        evs.iter()
+            .rev()
+            .find(|e| e.stream == Stream::Client)
+            .map(|e| e.principal_after)
+            .unwrap_or(0.0)
+    };
+    let (b_fin, m_fin) = (final_balance(&base_events), final_balance(&mod_events));
     println!(
-        "  • Финальный остаток долга:                    0.00 ₽  ──►            0.00 ₽   [{GREEN}OK: долг полностью закрыт{RESET}]"
+        "  • Финальный остаток долга:           {:>12.2} ₽  ──►  {:>12.2} ₽   [{}]",
+        b_fin,
+        m_fin,
+        if b_fin.abs() < 0.005 && m_fin.abs() < 0.005 {
+            format!("{GREEN}OK: долг полностью закрыт{RESET}")
+        } else {
+            format!("{RED}{BOLD}остаток не закрыт{RESET}")
+        }
     );
     println!("{BOLD}{CYAN}========================================================================================================================{RESET}");
     println!();
@@ -913,7 +928,7 @@ fn deal_to_kv(deal: &Deal) -> Vec<(&'static str, String)> {
             "repricing_dttm_rate_schedule",
             deal.repricing_dttm_rate_schedule
                 .iter()
-                .map(|d| d.to_string())
+                .map(|(d, r)| format!("{d},{r}"))
                 .collect::<Vec<_>>()
                 .join(" "),
         ),
@@ -1115,22 +1130,23 @@ fn convert(input_path: &Path, output_path: Option<&Path>) -> Result<()> {
         .cloned()
         .unwrap_or_default();
 
-    let (header_line, csv_line) = if !prepay.is_empty() {
-        let mut cols = DEAL_COLUMNS.to_vec();
+    let mut cols = DEAL_COLUMNS.to_vec();
+    if !prepay.is_empty() {
         cols.push("prepayment_schedule");
         row.push(prepay);
-        (cols.join(","), row.join(","))
-    } else {
-        (DEAL_COLUMNS.join(","), row.join(","))
-    };
+    }
 
+    // поля вида `дата,сумма` содержат запятые — пишем через csv с кавычками
     if let Some(out) = output_path {
-        let mut f = BufWriter::new(File::create(out)?);
-        writeln!(f, "{}", header_line)?;
-        writeln!(f, "{}", csv_line)?;
+        let mut w = csv::Writer::from_writer(BufWriter::new(File::create(out)?));
+        w.write_record(&cols)?;
+        w.write_record(&row)?;
+        w.flush()?;
         println!("Сохранено в CSV: {}", out.display());
     } else {
-        println!("{csv_line}");
+        let mut w = csv::WriterBuilder::new().from_writer(io::stdout());
+        w.write_record(&row)?;
+        w.flush()?;
     }
     Ok(())
 }
@@ -1418,7 +1434,14 @@ fn run(args: &RunArgs) -> Result<()> {
     let new_business_specs = match &args.new_business {
         Some(path) => {
             let f = File::open(path).with_context(|| format!("открытие {}", path.display()))?;
-            Some(cfcore::stress::parse_new_business(f).map_err(|e| anyhow!("{e}"))?)
+            let specs = cfcore::stress::parse_new_business(f).map_err(|e| anyhow!("{e}"))?;
+            // проверка спецификаций до старта потоков: ошибка не должна теряться в потоке чтения
+            let probe = report_override.unwrap_or_else(|| {
+                NaiveDate::from_ymd_opt(2022, 8, 31).expect("валидная дата по умолчанию")
+            });
+            cfcore::stress::expand_new_business(probe, &specs)
+                .map_err(|e| anyhow!("{}: {e}", path.display()))?;
+            Some(specs)
         }
         None => None,
     };
@@ -1458,13 +1481,13 @@ fn run(args: &RunArgs) -> Result<()> {
             let rep = inferred_report.unwrap_or_else(|| {
                 NaiveDate::from_ymd_opt(2022, 8, 31).expect("валидная дата по умолчанию")
             });
-            if let Ok(nb_deals) = cfcore::stress::expand_new_business(rep, &specs) {
-                for nb_chunk in nb_deals.chunks(chunk) {
-                    let batch: Vec<Result<Deal, DealError>> =
-                        nb_chunk.iter().cloned().map(Ok).collect();
-                    if in_tx.send(batch).is_err() {
-                        break;
-                    }
+            let nb_deals = cfcore::stress::expand_new_business(rep, &specs)
+                .expect("спецификации проверены до запуска");
+            for nb_chunk in nb_deals.chunks(chunk) {
+                let batch: Vec<Result<Deal, DealError>> =
+                    nb_chunk.iter().cloned().map(Ok).collect();
+                if in_tx.send(batch).is_err() {
+                    break;
                 }
             }
         }
@@ -1491,7 +1514,16 @@ fn run(args: &RunArgs) -> Result<()> {
             out.write_all(CASHFLOW_HEADER.join(",").as_bytes())?;
             out.write_all(b"\n")?;
         }
-        let mut errors = Vec::new();
+        let err_out: Box<dyn Write + Send> = if to_stdout {
+            Box::new(io::stderr())
+        } else {
+            Box::new(BufWriter::new(
+                File::create(&err_path)
+                    .with_context(|| format!("создание {}", err_path.display()))?,
+            ))
+        };
+        let mut errors = csv::Writer::from_writer(err_out);
+        errors.write_record(["deal_id", "severity", "code", "field", "message"])?;
         let mut sum = Summary::default();
         for c in out_rx {
             for piece in c.pieces {
@@ -1504,17 +1536,16 @@ fn run(args: &RunArgs) -> Result<()> {
             sum.deals_with_errors += c.failed;
             sum.warnings += c.warnings;
             sum.events += c.events;
-            errors.extend(c.errors);
+            for e in &c.errors {
+                errors
+                    .write_record([&e.deal_id, e.severity.as_str(), e.code, e.field, &e.message])
+                    .with_context(|| format!("запись {}", err_path.display()))?;
+            }
         }
         out.flush().context("закрытие файла cashflow")?;
-        if to_stdout {
-            write_errors_csv(io::stderr(), &errors).context("запись errors.csv в stderr")?;
-        } else {
-            let ef = File::create(&err_path)
-                .with_context(|| format!("создание {}", err_path.display()))?;
-            write_errors_csv(BufWriter::new(ef), &errors)
-                .with_context(|| format!("запись {}", err_path.display()))?;
-        }
+        errors
+            .flush()
+            .with_context(|| format!("запись {}", err_path.display()))?;
         Ok(sum)
     });
 

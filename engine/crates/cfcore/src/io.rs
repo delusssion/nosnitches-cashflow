@@ -302,7 +302,7 @@ fn parse_deal_row(
         repricing_dttm_rate_schedule: if g(28).trim().is_empty() {
             Vec::new()
         } else {
-            dates::parse_date_list(g(28))?
+            dates::parse_pairs(g(28))?
         },
         repricing_dttm_rate_schedule_fixed: if g(29).trim().is_empty() {
             Vec::new()
