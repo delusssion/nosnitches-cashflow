@@ -500,7 +500,7 @@ def generate_with_warnings(
 
     def prepay_step(p: dt.date) -> bool:
         """Досрочка в дату p (H10, H13); True — она погасила весь остаток."""
-        nonlocal balance, accrued, ann_payment, rgm_share, behavior_prev
+        nonlocal balance, accrued, sub_accrued, ann_payment, rgm_share, behavior_prev
         raw = prepay.get(p)
         if raw is None and smm and p < maturity and p in interest_future:
             m = (p - behavior_prev).days * 12 / 365
@@ -512,6 +512,11 @@ def generate_with_warnings(
         if amount == 0:
             return False
         closes = abs(balance - amount) < 1e-9
+        if closes and sub and p not in sub_future and sub_accrued != 0:
+            # досрочка закрыла тело в дату без субсидии — хвост субсидии в этот же день
+            emit(p, "sub_payment", "sub", sub_accrued, balance, balance, sub_rate_used, sub_base_used,
+                 (last_sub, p))
+            sub_accrued = 0.0
         emit(p, "prepayment", "client", amount, balance, 0.0 if closes else balance - amount,
              rate_used, base_used)
         balance = 0.0 if closes else balance - amount
@@ -575,6 +580,8 @@ def generate_with_warnings(
                 amount = balance
             elif disc == "ANN":
                 amount = ann_payment - interest_paid
+                if amount * balance < 0:  # платёж не покрыл проценты — тело не гасится
+                    amount = 0.0
             elif disc == "RGM":
                 amount = rgm_share
             else:

@@ -219,12 +219,14 @@ pub fn build(deal: &Deal, rates: &RateBook, cfg: &Config, client: &[Event]) -> V
         }
     }
 
-    // Хвост субсидии перед close: тело закрылось в дату без субсидии (§5, 3.5).
-    if let Some(close_ev) = client
-        .iter()
-        .rev()
-        .find(|e| e.payment_type == PaymentType::ClosePayment)
-    {
+    // Хвост субсидии: тело закрылось (close или досрочка на весь остаток) в дату без субсидии (§5, 3.5).
+    if let Some(close_ev) = client.iter().rev().find(|e| {
+        matches!(
+            e.payment_type,
+            PaymentType::ClosePayment | PaymentType::Prepayment
+        ) && e.principal_after == 0.0
+            && e.principal_before != 0.0
+    }) {
         let c = close_ev.payment_dttm;
         if !sub_future.contains(&c) && accrued != 0.0 {
             events.push(Event {

@@ -107,7 +107,7 @@ pub struct Deal {
     pub principal_payment: Vec<(NaiveDate, f64)>,
     /// Явные даты пересмотра ставки.
     pub repricing_dttm_schedule: Vec<NaiveDate>,
-    pub repricing_dttm_rate_schedule: Vec<NaiveDate>,
+    pub repricing_dttm_rate_schedule: Vec<(NaiveDate, f64)>,
     /// График фиксированной части ставки `дата -> ставка`.
     pub repricing_dttm_rate_schedule_fixed: Vec<(NaiveDate, f64)>,
 

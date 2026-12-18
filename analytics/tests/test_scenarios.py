@@ -118,3 +118,23 @@ def test_behavior_skipped_when_explicit_schedule():
     a = generate(deal, KEY_RATE, REPORT)
     b = generate(deal, KEY_RATE, REPORT, Scenario(behavior=BEHAVIOR_BUILTIN))
     assert a == b
+
+
+def test_ann_payment_below_interest_keeps_principal():
+    # накопленные проценты больше аннуитета: тело не гасится и не «выдаётся» обратно
+    deal = input_deals("prepay")[1] | {"prepayment_schedule": "", "accrued_interest": "5000000"}
+    events = generate(deal, KEY_RATE, REPORT)
+    body = [e for e in events if e["payment_type"] in BODY]
+    assert all(e["amount"] >= 0 for e in body)
+    assert body[0]["payment_dttm"] > events[0]["payment_dttm"]
+    assert sum(e["amount"] for e in body) == pytest.approx(float(deal["current_principal_amt"]), abs=1e-6)
+
+
+def test_full_prepayment_pays_subsidy_tail():
+    # досрочка на весь остаток 20.12 — между датами субсидии (13-е числа): хвост субсидии в тот же день
+    deal = input_deals("prepay")[47] | {"prepayment_schedule": "2022-12-20,1000000000"}
+    events = generate(deal, KEY_RATE, REPORT)
+    tail = [e for e in events if e["payment_type"] == "sub_payment" and e["payment_dttm"] == dt.date(2022, 12, 20)]
+    assert len(tail) == 1 and tail[0]["amount"] > 0
+    assert tail[0]["accrual_start_dttm"] == dt.date(2022, 12, 13)
+    assert max(e["payment_dttm"] for e in events) == dt.date(2022, 12, 20)

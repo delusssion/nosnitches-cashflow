@@ -176,6 +176,15 @@ fn principal_dates_all(deal: &Deal, interest_all: &[NaiveDate], cfg: &Config) ->
 /// Все даты пересмотра ставки клиента (§2.1): явный список ∪ правило.
 /// Прошлые даты нужны для даты фиксинга (§6.2).
 pub(crate) fn client_repricing_all(deal: &Deal) -> Vec<NaiveDate> {
+    // FIXED пересматривается только по графику фиксированной ставки, как в эталоне
+    if deal.rate_type_cd == RateType::Fixed {
+        return sorted_unique(
+            deal.repricing_dttm_rate_schedule_fixed
+                .iter()
+                .map(|(d, _)| *d)
+                .collect(),
+        );
+    }
     let mut out = deal.repricing_dttm_schedule.clone();
     if deal.repricing_rule.period_cd.is_some() {
         out.extend(dates::rule_schedule(
@@ -201,9 +210,12 @@ fn indicator_value(
     lag: Option<&str>,
     fallback: Option<f64>,
 ) -> f64 {
-    let lag_months = lag.and_then(dates::parse_lag_months).unwrap_or(0);
+    let look = match lag.and_then(dates::parse_lag) {
+        Some(l) => l.apply(fixing),
+        None => fixing,
+    };
     match code.and_then(|c| rates.get(c)) {
-        Some(series) => series.fixing(fixing, lag_months, report, cfg.scenario_shift),
+        Some(series) => series.fixing(look, 0, report, cfg.scenario_shift),
         None => fallback.unwrap_or(0.0),
     }
 }
@@ -600,7 +612,15 @@ fn run_timeline(deal: &Deal, rates: &RateBook, cfg: &Config) -> Vec<Event> {
                 balance
             } else {
                 match deal.discriminator {
-                    Discriminator::Ann => ann_payment - interest_paid,
+                    // платёж не покрыл проценты — тело не гасится (знак против остатка)
+                    Discriminator::Ann => {
+                        let a = ann_payment - interest_paid;
+                        if a * balance < 0.0 {
+                            0.0
+                        } else {
+                            a
+                        }
+                    }
                     Discriminator::Rgm => rgm_share,
                     Discriminator::Simple => planned.get(&p).copied().unwrap_or(0.0),
                 }
@@ -609,43 +629,46 @@ fn run_timeline(deal: &Deal, rates: &RateBook, cfg: &Config) -> Vec<Event> {
             let amount =
                 f64::max(0.0, f64::min(raw.abs(), balance.abs())) * (1.0_f64.copysign(balance));
             let closes = is_last || (balance - amount).abs() < 1e-9;
-            // тело гасится в дату без процентов — хвост периода платим здесь (§4.3)
-            if closes && !interest_future.contains(&p) && accrued != 0.0 {
+            // нулевое плановое тело (ANN не покрыл проценты) не выводим, как в эталоне
+            if closes || amount != 0.0 {
+                // тело гасится в дату без процентов — хвост периода платим здесь (§4.3)
+                if closes && !interest_future.contains(&p) && accrued != 0.0 {
+                    events.push(mk_event(
+                        p,
+                        PaymentType::InterestPayment,
+                        Stream::Client,
+                        accrued,
+                        balance,
+                        balance,
+                        rate_used,
+                        base_used,
+                        Some((last_interest, p)),
+                        conv,
+                    ));
+                    accrued = 0.0;
+                }
+                let ptype = if closes {
+                    PaymentType::ClosePayment
+                } else {
+                    PaymentType::PrincipalPayment
+                };
+                let after = if closes { 0.0 } else { balance - amount };
                 events.push(mk_event(
                     p,
-                    PaymentType::InterestPayment,
+                    ptype,
                     Stream::Client,
-                    accrued,
+                    amount,
                     balance,
-                    balance,
-                    rate_used,
-                    base_used,
-                    Some((last_interest, p)),
+                    after,
+                    rate,
+                    base,
+                    None,
                     conv,
                 ));
-                accrued = 0.0;
-            }
-            let ptype = if closes {
-                PaymentType::ClosePayment
-            } else {
-                PaymentType::PrincipalPayment
-            };
-            let after = if closes { 0.0 } else { balance - amount };
-            events.push(mk_event(
-                p,
-                ptype,
-                Stream::Client,
-                amount,
-                balance,
-                after,
-                rate,
-                base,
-                None,
-                conv,
-            ));
-            balance = if closes { 0.0 } else { balance - amount };
-            if balance == 0.0 {
-                break;
+                balance = if closes { 0.0 } else { balance - amount };
+                if balance == 0.0 {
+                    break;
+                }
             }
         }
 
@@ -1244,5 +1267,120 @@ mod tests {
             ev.iter().all(|e| e.payment_type != PaymentType::Prepayment),
             "для SIMPLE поведенческие досрочки отключены (ответ эксперта 2026-12-14)"
         );
+    }
+
+    #[test]
+    fn ann_payment_below_interest_does_not_repay_principal() {
+        let mut dl = deal();
+        dl.discriminator = Discriminator::Ann;
+        dl.maturity_dttm = d("2023-02-28");
+        dl.regular_payment_rule = PaymentRule {
+            start_dttm: Some(d("2022-08-31")),
+            period_cd: Some(PeriodCd::Months(1)),
+            day_num: Some(-1),
+        };
+        // накопленные проценты больше аннуитетного платежа: тело в первую дату не гасится
+        dl.accrued_interest = Some(300_000.0);
+        let (events, _) = build_cashflow(&dl, &RateBook::new(), &cfg());
+        let body: Vec<&Event> = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.payment_type,
+                    PaymentType::PrincipalPayment | PaymentType::ClosePayment
+                )
+            })
+            .collect();
+        assert!(body.iter().all(|e| e.amount >= 0.0));
+        assert!(body.iter().all(|e| e.payment_dttm != d("2022-09-30")));
+        let total: f64 = body.iter().map(|e| e.amount).sum();
+        assert!((total - 1_000_000.0).abs() < 1e-6);
+
+        let mut dep = dl.clone();
+        dep.current_principal_amt = -1_000_000.0;
+        let (events, _) = build_cashflow(&dep, &RateBook::new(), &cfg());
+        assert!(events
+            .iter()
+            .filter(|e| e.payment_type == PaymentType::PrincipalPayment)
+            .all(|e| e.amount <= 0.0 && e.payment_dttm != d("2022-09-30")));
+    }
+
+    #[test]
+    fn fixed_reprices_by_fixed_rate_schedule_only() {
+        let mut dl = deal();
+        dl.interest_rate = 0.09;
+        dl.maturity_dttm = d("2022-12-31");
+        dl.interest_payment = vec![d("2022-10-31"), d("2022-11-30")];
+        dl.repricing_dttm_rate_schedule_fixed = vec![(d("2022-10-15"), 0.12)];
+        // правило пересмотра у FIXED не порождает событий
+        dl.repricing_rule = PaymentRule {
+            start_dttm: Some(d("2022-08-31")),
+            period_cd: Some(PeriodCd::Months(1)),
+            day_num: Some(-1),
+        };
+        let (events, _) = build_cashflow(&dl, &RateBook::new(), &cfg());
+        let repr: Vec<&Event> = events
+            .iter()
+            .filter(|e| e.payment_type == PaymentType::Repricing)
+            .collect();
+        assert_eq!(repr.len(), 1);
+        assert_eq!(repr[0].payment_dttm, d("2022-10-15"));
+        assert_eq!(repr[0].rate, Some(0.12));
+    }
+
+    #[test]
+    fn full_prepayment_pays_subsidy_tail() {
+        let mut dl = deal();
+        dl.interest_payment_rule = PaymentRule {
+            start_dttm: Some(d("2022-08-31")),
+            period_cd: Some(PeriodCd::Months(1)),
+            day_num: Some(-1),
+        };
+        dl.sub_rate_type_cd = Some("FIXED".into());
+        dl.sub_interest_rate = Some(0.03);
+        dl.sub_payment_rule = PaymentRule {
+            start_dttm: Some(d("2022-06-30")),
+            period_cd: Some(PeriodCd::Months(3)),
+            day_num: Some(-1),
+        };
+        dl.prepayment_schedule = vec![(d("2022-11-15"), 1_000_000.0)];
+        let (events, _) = build_cashflow(&dl, &RateBook::new(), &cfg());
+        let tail = events
+            .iter()
+            .find(|e| {
+                e.payment_type == PaymentType::SubPayment && e.payment_dttm == d("2022-11-15")
+            })
+            .expect("хвост субсидии в день полной досрочки");
+        assert_eq!(tail.accrual_start_dttm, Some(d("2022-09-30")));
+        assert!((tail.amount - 1_000_000.0 * 0.03 * 46.0 / 365.0).abs() < 1e-6);
+        assert!(events.iter().all(|e| e.payment_dttm <= d("2022-11-15")));
+    }
+
+    #[test]
+    fn indicator_lag_in_days() {
+        let mut dl = deal();
+        dl.rate_type_cd = RateType::Float;
+        dl.interest_rate = 0.0;
+        dl.base_indicator = Some("CBKEY1M".into());
+        dl.deal_dttm = Some(d("2022-07-01"));
+        dl.maturity_dttm = d("2022-12-31");
+        dl.interest_payment = vec![d("2022-10-31")];
+        dl.repricing_dttm_schedule = vec![d("2022-08-01")];
+        let mut book = RateBook::new();
+        book.insert(crate::rates::RateSeries::new(
+            "CBKEY1M",
+            vec![(d("2022-07-01"), 0.08), (d("2022-07-25"), 0.09)],
+        ));
+        let rate = |lag: Option<&str>| {
+            let mut x = dl.clone();
+            x.indicator_lag_cd = lag.map(String::from);
+            let (ev, _) = build_cashflow(&x, &book, &cfg());
+            ev.iter()
+                .find(|e| e.payment_type == PaymentType::InterestPayment)
+                .and_then(|e| e.base_rate)
+        };
+        assert_eq!(rate(None), Some(0.09));
+        assert_eq!(rate(Some("-5D")), Some(0.09)); // смотр 27.07
+        assert_eq!(rate(Some("-10D")), Some(0.08)); // смотр 22.07
     }
 }

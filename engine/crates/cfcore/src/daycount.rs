@@ -15,6 +15,9 @@ pub fn days_between(d1: NaiveDate, d2: NaiveDate) -> i64 {
 /// * ACT/ACT ISDA — фактические дни, поделённые на длину своего
 ///   календарного года (365 или 366), сегменты суммируются.
 pub fn year_fraction(d1: NaiveDate, d2: NaiveDate, dc: DayConvention) -> f64 {
+    if d2 <= d1 {
+        return 0.0;
+    }
     match dc {
         DayConvention::Act365 => f64::from(days_between(d1, d2) as i32) / 365.0,
         DayConvention::ActActIsda => act_act_isda(d1, d2),
@@ -107,6 +110,10 @@ mod tests {
         );
         assert_eq!(
             year_fraction(d("2022-09-01"), d("2022-08-31"), DayConvention::ActActIsda),
+            0.0
+        );
+        assert_eq!(
+            year_fraction(d("2022-09-01"), d("2022-08-31"), DayConvention::Act365),
             0.0
         );
     }

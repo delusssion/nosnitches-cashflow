@@ -69,12 +69,32 @@ pub fn parse_period_cd(s: &str) -> Option<PeriodCd> {
     }
 }
 
-/// Разбор лага индикатора в месяцах: `-1M` -> `-1`, `2M` -> `2`.
-pub fn parse_lag_months(s: &str) -> Option<i32> {
+/// Лаг индикатора: `-1M` — на месяц назад, `-5D` — на 5 дней назад.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndicatorLag {
+    Months(i32),
+    Days(i32),
+}
+
+impl IndicatorLag {
+    pub fn apply(self, d: NaiveDate) -> NaiveDate {
+        match self {
+            IndicatorLag::Months(n) => add_months(d, n),
+            IndicatorLag::Days(n) => d + chrono::Duration::days(i64::from(n)),
+        }
+    }
+}
+
+/// Разбор лага индикатора: `-1M`, `2M`, `-5D`.
+pub fn parse_lag(s: &str) -> Option<IndicatorLag> {
     let s = s.trim();
-    let body = s.strip_prefix('-').unwrap_or(s);
-    let n = body.strip_suffix('M')?.parse::<i32>().ok()?;
-    Some(if s.starts_with('-') { -n } else { n })
+    let (num, unit) = s.split_at(s.len().checked_sub(1)?);
+    let n = num.parse::<i32>().ok()?;
+    match unit {
+        "M" => Some(IndicatorLag::Months(n)),
+        "D" => Some(IndicatorLag::Days(n)),
+        _ => None,
+    }
 }
 
 /// Все даты правила в интервале (`start_dttm`, `until`] — методика §2.2:
@@ -196,9 +216,14 @@ mod tests {
 
     #[test]
     fn lag_parsing() {
-        assert_eq!(parse_lag_months("-1M"), Some(-1));
-        assert_eq!(parse_lag_months("2M"), Some(2));
-        assert_eq!(parse_lag_months("45D"), None);
+        assert_eq!(parse_lag("-1M"), Some(IndicatorLag::Months(-1)));
+        assert_eq!(parse_lag("2M"), Some(IndicatorLag::Months(2)));
+        assert_eq!(parse_lag("-5D"), Some(IndicatorLag::Days(-5)));
+        assert_eq!(parse_lag("1Y"), None);
+        assert_eq!(
+            IndicatorLag::Days(-5).apply(d("2022-10-01")),
+            d("2022-09-26")
+        );
     }
 
     /// Окно (after, until] поверх полной сетки правила — как зовут движки.
